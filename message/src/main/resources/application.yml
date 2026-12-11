@@ -1,0 +1,152 @@
+server:
+  port: 8084
+  shutdown: graceful
+
+spring:
+  application:
+    name: night-im-message
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  datasource:
+    url: ${NIGHT_IM_MYSQL_URL:jdbc:mysql://127.0.0.1:3306/night_im?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false}
+    username: ${NIGHT_IM_MYSQL_USERNAME}
+    password: ${NIGHT_IM_MYSQL_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 2
+      # 发送链路对延迟敏感：获取连接最多等 3 秒，超时快速失败而不是拖住 gRPC 调用。
+      connection-timeout: 3000
+      validation-timeout: 1000
+      max-lifetime: 1800000
+      keepalive-time: 60000
+  data:
+    redis:
+      # 群成员缓存是可选加速：Redis 不可用时接收成员展开回源 MySQL，发送链路不因此失败。
+      host: ${NIGHT_IM_REDIS_HOST:127.0.0.1}
+      port: ${NIGHT_IM_REDIS_PORT:6379}
+      password: ${NIGHT_IM_REDIS_PASSWORD:}
+      database: ${NIGHT_IM_REDIS_DATABASE:0}
+      timeout: 1000ms
+      connect-timeout: 1000ms
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+
+nightim:
+  nacos:
+    # 只做服务注册/发现，不做配置中心；关闭或 Nacos 不可用时回退配置地址。
+    enabled: ${NIGHT_IM_NACOS_ENABLED:false}
+    register-enabled: ${NIGHT_IM_NACOS_REGISTER_ENABLED:true}
+    discovery-enabled: ${NIGHT_IM_NACOS_DISCOVERY_ENABLED:true}
+    server-addr: ${NIGHT_IM_NACOS_SERVER_ADDR:}
+    namespace: ${NIGHT_IM_NACOS_NAMESPACE:}
+    group: ${NIGHT_IM_NACOS_GROUP:night-im}
+    username: ${NIGHT_IM_NACOS_USERNAME:}
+    password: ${NIGHT_IM_NACOS_PASSWORD:}
+    cluster: ${NIGHT_IM_NACOS_CLUSTER:DEFAULT}
+    instance-ip: ${NIGHT_IM_NACOS_INSTANCE_IP:}
+    service-name: night-im-message
+    port: ${server.port:8084}
+    metadata:
+      http-port: ${server.port:8084}
+      grpc-port: ${NIGHT_IM_MESSAGE_GRPC_PORT:9090}
+  message:
+    grpc:
+      # Connect -> Message 内网发送入口，独立于 HTTP 端口 8084。
+      port: ${NIGHT_IM_MESSAGE_GRPC_PORT:9090}
+    mq:
+      # 开发机没有 RocketMQ 时保持关闭：消息仍持久化，接收端靠后续同步水位补齐。
+      enabled: ${NIGHT_IM_MQ_ENABLED:false}
+      namesrv-addr: ${NIGHT_IM_MQ_NAMESRV:127.0.0.1:9876}
+      topic: ${NIGHT_IM_MQ_TOPIC:im-message-created}
+      recall-topic: ${NIGHT_IM_MQ_RECALL_TOPIC:im-message-recalled}
+      producer-group: ${NIGHT_IM_MQ_PRODUCER_GROUP:night-im-message-producer}
+      send-timeout-ms: 1000
+      # 群聊按接收成员分片发布：一片一条 MQ 事件，避免大群按人逐条放大消息数。
+      fanout-shard-size: ${NIGHT_IM_MQ_FANOUT_SHARD_SIZE:200}
+    read-receipt:
+      # WS 命令 17 → Connect 直投 MQ → 本消费者校验后攒批落库；关闭时不创建消费者。
+      enabled: ${NIGHT_IM_READ_RECEIPT_ENABLED:false}
+      namesrv-addr: ${NIGHT_IM_MQ_NAMESRV:127.0.0.1:9876}
+      topic: ${NIGHT_IM_READ_RECEIPT_TOPIC:im-read-receipt}
+      consumer-group: ${NIGHT_IM_READ_RECEIPT_GROUP:night-im-message-read-receipt}
+      consume-thread-min: 4
+      consume-thread-max: 8
+      flush-interval-ms: 60000
+      flush-max-events: 500
+      buffer-max-events: 10000
+    group-member-cache:
+      # 失效由 Core 在事务提交后执行；TTL 是失效失败与并发回填竞态的最后兜底。
+      enabled: ${NIGHT_IM_GROUP_MEMBER_CACHE_ENABLED:true}
+      ttl-ms: ${NIGHT_IM_GROUP_MEMBER_CACHE_TTL_MS:60000}
+    attachment:
+      # 附件内容只走对象存储预签名 URL，不经过 Message。未配置 AK/SK 时附件接口返回 50301，
+      # 文本消息、已读回执与同步不受影响。
+      endpoint: ${NIGHT_IM_S3_ENDPOINT:http://127.0.0.1:9000}
+      region: ${NIGHT_IM_S3_REGION:us-east-1}
+      access-key: ${NIGHT_IM_S3_ACCESS_KEY:}
+      secret-key: ${NIGHT_IM_S3_SECRET_KEY:}
+      bucket: ${NIGHT_IM_S3_BUCKET:night-im-attachments}
+      path-style: ${NIGHT_IM_S3_PATH_STYLE:true}
+      upload-ttl: ${NIGHT_IM_S3_UPLOAD_TTL:PT15M}
+      download-ttl: ${NIGHT_IM_S3_DOWNLOAD_TTL:PT10M}
+      max-file-size: ${NIGHT_IM_S3_MAX_FILE_SIZE:104857600}
+    sync:
+      # 增量同步分页：游标由客户端按 device + conversation 持有，服务端不保存。
+      default-page-size: ${NIGHT_IM_MESSAGE_SYNC_DEFAULT_PAGE_SIZE:100}
+      max-page-size: ${NIGHT_IM_MESSAGE_SYNC_MAX_PAGE_SIZE:200}
+      # 离线 ZSET 读取只是重连快速预览；关闭后客户端直接走权威增量同步。
+      offline-cache-enabled: ${NIGHT_IM_MESSAGE_SYNC_OFFLINE_CACHE_ENABLED:true}
+    recall:
+      # 发送者撤回自己的消息用 window；群主/管理员撤回他人消息用 admin-window。
+      # 撤回不删除正文、不改变 seq。
+      window: ${NIGHT_IM_MESSAGE_RECALL_WINDOW:PT2M}
+      admin-window: ${NIGHT_IM_MESSAGE_RECALL_ADMIN_WINDOW:PT24H}
+    search:
+      # ES 只存派生索引；关闭或不可用时搜索返回 50301，消息发送/撤回/同步不受影响。
+      enabled: ${NIGHT_IM_MESSAGE_SEARCH_ENABLED:false}
+      uris: ${NIGHT_IM_ES_URIS:http://127.0.0.1:9200}
+      index: ${NIGHT_IM_ES_MESSAGE_INDEX:nightim_message_v1}
+      # 默认 standard；服务器安装 IK 后可改为 ik_max_word，并升级索引名版本。
+      analyzer: ${NIGHT_IM_ES_ANALYZER:standard}
+      default-page-size: ${NIGHT_IM_MESSAGE_SEARCH_DEFAULT_PAGE_SIZE:20}
+      max-page-size: ${NIGHT_IM_MESSAGE_SEARCH_MAX_PAGE_SIZE:50}
+      reindex-batch-size: ${NIGHT_IM_MESSAGE_SEARCH_REINDEX_BATCH_SIZE:200}
+      connect-timeout-ms: ${NIGHT_IM_ES_CONNECT_TIMEOUT_MS:2000}
+      socket-timeout-ms: ${NIGHT_IM_ES_SOCKET_TIMEOUT_MS:5000}
+
+management:
+  prometheus:
+    metrics:
+      export:
+        enabled: true
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: never
+  health:
+    redis:
+      # Redis 只做缓存，故障时回源 MySQL；不能因为 Redis 不可用把 Message 标记为 DOWN。
+      enabled: false
+    elasticsearch:
+      # ES 只是消息搜索的派生索引，故障时搜索降级 50301；不能因此把 Message 标记为 DOWN
+      # 被 LB 摘除，进而影响发送/同步主链路。
+      enabled: false
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  level:
+    com.nightim: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %5p [%X{requestId:-}] [%15.15t] %-40.40logger{39} : %m%n"

@@ -1,0 +1,41 @@
+# night-imServer Prometheus 抓取配置（示例）。
+# Gateway/Core/Message 走 Spring Boot Actuator；Connect/Dispatch 走独立指标端口。
+# 默认按“应用跑在宿主机、Prometheus 跑在容器”配置 host.docker.internal；
+# 如果应用也部署在同一容器网络，把 targets 换成服务名即可。
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: night-im-gateway
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:8081"]
+
+  - job_name: night-im-core
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:8083"]
+
+  - job_name: night-im-message
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:8084"]
+
+  - job_name: night-im-connect
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:9101"]
+
+  - job_name: night-im-dispatch
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:9102"]

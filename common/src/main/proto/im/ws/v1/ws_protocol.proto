@@ -1,0 +1,188 @@
+syntax = "proto3";
+
+package im.ws.v1;
+
+option java_multiple_files = true;
+option java_package = "com.nightim.common.proto.ws.v1";
+option java_outer_classname = "WsProtocolProto";
+
+// 客户端与 Connect 之间的 WebSocket 二进制帧。字段定义与 docs/api/websocket-protocol.md 保持一致。
+message WsEnvelope {
+  uint32 protocol_version = 1; // 当前 1
+  Command command = 2;
+  string request_id = 3;
+  string client_msg_id = 4;
+  int64 timestamp = 5;
+  oneof body {
+    AuthRequest auth = 10;
+    AuthResult auth_result = 11;
+    Ping ping = 12;
+    Pong pong = 13;
+    SendMessageRequest send_message = 14;
+    SendMessageAck send_ack = 15;
+    MessagePush message_push = 16;
+    ClientAck client_ack = 17;
+    // 长连接批量上报已读；Connect 直投 MQ，名单由 Message 异步落库。
+    ReadReceiptBatch read_receipt_batch = 21;
+    ReadReceiptAck read_receipt_ack = 22;
+    // 仅在 ClientAck.want_result=true 时由服务端返回，旧客户端不会收到该帧。
+    ClientAckResult client_ack_result = 19;
+    // 撤回推送是增量命令，旧客户端不认识时忽略即可；同步补偿仍可补齐撤回状态。
+    RecallPush recall_push = 20;
+    ErrorInfo error = 90;
+    Kick kick = 91;
+  }
+  reserved 18; // 原 ReadReceipt body 字段，禁止复用
+}
+
+enum Command {
+  COMMAND_UNSPECIFIED = 0;
+  AUTH = 1;
+  AUTH_RESULT = 2;
+  PING = 3;
+  PONG = 4;
+  SEND_MESSAGE = 10;
+  SEND_ACK = 11;
+  MESSAGE = 12;
+  CLIENT_ACK = 13;
+  reserved 14;
+  reserved "READ_RECEIPT";
+  READ_RECEIPT_BATCH = 17;
+  READ_RECEIPT_ACK = 18;
+  CLIENT_ACK_RESULT = 15;
+  MESSAGE_RECALLED = 16;
+  ERROR = 90;
+  KICK = 91;
+}
+
+message AuthRequest {
+  string access_token = 1;
+}
+
+message AuthResult {
+  bool success = 1;
+  uint32 heartbeat_interval_ms = 2;
+  ErrorInfo error = 3;
+}
+
+message Ping {}
+
+message Pong {
+  int64 server_timestamp = 1;
+}
+
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  TEXT = 1;
+  IMAGE = 2;
+  FILE = 3;
+  VOICE = 4;
+}
+
+message SendMessageRequest {
+  string conversation_id = 1;
+  MessageType type = 2;
+  oneof content {
+    string text = 3;
+    string file_id = 4;
+  }
+}
+
+enum AckStatus {
+  ACK_STATUS_UNSPECIFIED = 0;
+  OK = 1;
+  DUPLICATE = 2;
+  RETRYABLE = 3;
+  REJECTED = 4;
+}
+
+message SendMessageAck {
+  AckStatus status = 1;
+  string message_id = 2;
+  string conversation_id = 3;
+  int64 seq = 4;
+  int64 server_timestamp = 5;
+  ErrorInfo error = 6;
+}
+
+message MessagePush {
+  string message_id = 1;
+  string conversation_id = 2;
+  int64 seq = 3;
+  string sender_member_id = 4;
+  MessageType type = 5;
+  oneof content {
+    string text = 6;
+    AttachmentRef attachment = 7;
+  }
+  int64 client_timestamp = 8;
+  int64 server_timestamp = 9;
+}
+
+message AttachmentRef {
+  string file_id = 1;
+  string file_name = 2;
+  int64 file_size = 3;
+  string content_type = 4;
+  string checksum = 5;
+}
+
+message ClientAck {
+  repeated AckItem items = 1;
+  // 显式请求服务端回 CLIENT_ACK_RESULT；不设置时保持旧行为（不回帧）。
+  bool want_result = 2;
+}
+
+message ClientAckResult {
+  uint32 accepted_count = 1; // 通过校验并已上报 Dispatch 的条数
+  uint32 removed_count = 2;  // Dispatch 实际删除的离线副本条数
+  ErrorInfo error = 3;       // 上报失败时返回；成功时不设置
+}
+
+message AckItem {
+  string message_id = 1;
+  string conversation_id = 2;
+  int64 seq = 3;
+}
+
+message ReadReceiptBatch {
+  string conversation_id = 1;
+  repeated ReadReceiptItem items = 2; // 单帧最多 200 条
+}
+
+message ReadReceiptItem {
+  string message_id = 1; // message_uuid
+  uint64 sender_id = 2;  // 发送者成员 ID，来自服务端下发载荷
+  uint64 seq = 3;
+}
+
+message ReadReceiptAck {
+  uint32 accepted_count = 1; // 已投递 MQ 的条数
+}
+
+message RecallPush {
+  string message_id = 1;
+  string conversation_id = 2;
+  int64 seq = 3;
+  string operator_member_id = 4;
+  int64 recalled_at = 5; // epoch millis
+}
+
+message ErrorInfo {
+  uint32 code = 1;
+  string message = 2;
+  bool retryable = 3;
+  uint32 retry_after_ms = 4;
+}
+
+enum KickReason {
+  KICK_REASON_UNSPECIFIED = 0;
+  TOKEN_REVOKED = 1;
+  MEMBER_DISABLED = 2;
+  SERVER_SHUTTING_DOWN = 3;
+  CONNECTION_EXPIRED = 4;
+}
+
+message Kick {
+  KickReason reason = 1;
+}

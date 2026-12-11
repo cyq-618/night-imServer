@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package im.message.v1;
+
+import "im/ws/v1/ws_protocol.proto";
+
+option java_multiple_files = true;
+option java_package = "com.nightim.common.proto.message.v1";
+option java_outer_classname = "MessageServiceProto";
+
+// Connect -> Message 的内部同步调用。tenant/member/device 由 Connect 的鉴权上下文填充，
+// 不复用客户端帧，避免信任客户端自报身份。
+service MessageService {
+  rpc SendMessage(SendMessageGrpcRequest) returns (SendMessageGrpcResponse);
+}
+
+message SendMessageGrpcRequest {
+  int64 tenant_id = 1;
+  int64 sender_member_id = 2;
+  string device_id = 3;
+  string conversation_id = 4;
+  string client_msg_id = 5;
+  im.ws.v1.MessageType type = 6;
+  string text = 7;
+  int64 client_timestamp = 8;
+  // 附件消息必填：上传凭证签发的 file_id；文本消息必须为空。
+  string file_id = 9;
+}
+
+message SendMessageGrpcResponse {
+  im.ws.v1.AckStatus status = 1;
+  string client_msg_id = 2;
+  string message_id = 3;
+  string conversation_id = 4;
+  int64 seq = 5;
+  int64 server_timestamp = 6;
+  im.ws.v1.ErrorInfo error = 7;
+}

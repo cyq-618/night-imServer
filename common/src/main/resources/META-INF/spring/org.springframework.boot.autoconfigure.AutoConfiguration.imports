@@ -1,0 +1,3 @@
+com.nightim.common.web.CommonWebAutoConfiguration
+com.nightim.common.nacos.NacosAutoConfiguration
+com.nightim.common.nacos.ServiceDiscoveryAutoConfiguration

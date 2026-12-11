@@ -1,0 +1,83 @@
+server:
+  port: 8083
+  shutdown: graceful
+
+spring:
+  application:
+    name: night-im-core
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  datasource:
+    url: ${NIGHT_IM_MYSQL_URL:jdbc:mysql://127.0.0.1:3306/night_im?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false}
+    username: ${NIGHT_IM_MYSQL_USERNAME}
+    password: ${NIGHT_IM_MYSQL_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      # 获取连接最多等 3 秒，避免请求线程在连接池耗尽时长时间挂起。
+      connection-timeout: 3000
+      validation-timeout: 1000
+      max-lifetime: 1800000
+      keepalive-time: 60000
+  data:
+    redis:
+      # 只用于群成员缓存失效；事务提交后删除 Key，失败由 Message 侧 TTL 兜底。
+      host: ${NIGHT_IM_REDIS_HOST:127.0.0.1}
+      port: ${NIGHT_IM_REDIS_PORT:6379}
+      password: ${NIGHT_IM_REDIS_PASSWORD:}
+      database: ${NIGHT_IM_REDIS_DATABASE:0}
+      timeout: 1000ms
+      connect-timeout: 1000ms
+
+nightim:
+  nacos:
+    # 只做服务注册/发现，不做配置中心；关闭或 Nacos 不可用时回退配置地址。
+    enabled: ${NIGHT_IM_NACOS_ENABLED:false}
+    register-enabled: ${NIGHT_IM_NACOS_REGISTER_ENABLED:true}
+    discovery-enabled: ${NIGHT_IM_NACOS_DISCOVERY_ENABLED:true}
+    server-addr: ${NIGHT_IM_NACOS_SERVER_ADDR:}
+    namespace: ${NIGHT_IM_NACOS_NAMESPACE:}
+    group: ${NIGHT_IM_NACOS_GROUP:night-im}
+    username: ${NIGHT_IM_NACOS_USERNAME:}
+    password: ${NIGHT_IM_NACOS_PASSWORD:}
+    cluster: ${NIGHT_IM_NACOS_CLUSTER:DEFAULT}
+    instance-ip: ${NIGHT_IM_NACOS_INSTANCE_IP:}
+    service-name: night-im-core
+    port: ${server.port:8083}
+    metadata:
+      http-port: ${server.port:8083}
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+
+management:
+  prometheus:
+    metrics:
+      export:
+        enabled: true
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: never
+  health:
+    redis:
+      # 缓存失效失败不阻断群成员变更；不能让 Redis 状态把 Core 标记为 DOWN。
+      enabled: false
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  level:
+    com.nightim: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %5p [%X{requestId:-}] [%15.15t] %-40.40logger{39} : %m%n"

@@ -1,0 +1,11 @@
+target/
+*.class
+*.log
+
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+deploy/dev/.env
+deploy/dev/jwt/

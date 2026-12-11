@@ -1,0 +1,13 @@
+route:
+  receiver: default
+  group_by: ["alertname"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: default
+    # 接入企业 webhook/邮件时取消注释并替换地址。
+    # webhook_configs:
+    #   - url: http://host.docker.internal:8082/alert
+    #     send_resolved: true

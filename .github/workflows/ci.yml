@@ -1,0 +1,90 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Test (JDK 17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Check commit message
+        run: |
+          subject=$(git log -1 --pretty=%s)
+          echo "subject: $subject"
+          case "$subject" in
+            Merge*) exit 0 ;;
+          esac
+          if ! printf '%s' "$subject" | grep -Eq '^(feat|fix|refactor|test|docs|perf)\((gateway|core|message|dispatch|connect|common)\): .+$'; then
+            echo "::error::提交信息不符合 <type>(<module>): <简述>"
+            exit 1
+          fi
+
+      - name: Migrations are append-only
+        if: github.event_name == 'pull_request'
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          git fetch origin "$base" --depth=1
+          changed=$(git diff --name-status "$base" HEAD -- deploy/migration | awk '$1 != "A"')
+          if [ -n "$changed" ]; then
+            echo "::error::deploy/migration 只允许新增文件，禁止修改或删除"
+            echo "$changed"
+            exit 1
+          fi
+
+      - name: Build and test
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -ntp clean verify
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: "**/target/surefire-reports/**"
+          if-no-files-found: ignore
+          retention-days: 7
+
+  static-analysis:
+    name: Error Prone & Spotless
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Error Prone
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -ntp -Perrorprone clean compile
+
+      - name: Spotless
+        run: ./mvnw -B -ntp spotless:check

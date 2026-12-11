@@ -1,0 +1,166 @@
+package com.nightim.dispatch.offline;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.nightim.common.offline.OfflineMessage;
+import com.nightim.common.offline.OfflineMessageKey;
+import com.nightim.dispatch.config.DispatchProperties;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.data.redis.connection.RedisPassword;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
+
+/**
+ * 真实 Redis 的设备维度离线缓存用例。默认不执行；设置 NIGHT_IM_REDIS_HOST 后手动跑： NIGHT_IM_REDIS_HOST=... .\mvnw.cmd -pl
+ * dispatch -am test "-Dtest=RedisOfflineMessageStoreIT" "-Dsurefire.failIfNoSpecifiedTests=false"
+ */
+@EnabledIfEnvironmentVariable(named = "NIGHT_IM_REDIS_HOST", matches = ".+")
+class RedisOfflineMessageStoreIT {
+
+  private static final long CONVERSATION_ID = 300L;
+  private static final long TTL_MS = 60_000L;
+  private static final int MAX_PER_CONVERSATION = 3;
+
+  private LettuceConnectionFactory factory;
+  private StringRedisTemplate redis;
+  private RedisOfflineMessageStore store;
+  private ObjectMapper objectMapper;
+  private long tenantId;
+  private long memberId;
+  private String deviceId;
+
+  @BeforeEach
+  void setUp() {
+    RedisStandaloneConfiguration configuration =
+        new RedisStandaloneConfiguration(
+            System.getenv("NIGHT_IM_REDIS_HOST"),
+            Integer.parseInt(System.getenv().getOrDefault("NIGHT_IM_REDIS_PORT", "6379")));
+    String password = System.getenv("NIGHT_IM_REDIS_PASSWORD");
+    if (password != null && !password.isBlank()) {
+      configuration.setPassword(RedisPassword.of(password));
+    }
+    factory = new LettuceConnectionFactory(configuration);
+    factory.afterPropertiesSet();
+    redis = new StringRedisTemplate(factory);
+    redis.afterPropertiesSet();
+    objectMapper = new ObjectMapper();
+    store =
+        new RedisOfflineMessageStore(
+            redis,
+            objectMapper,
+            new DispatchProperties.Offline(true, TTL_MS, MAX_PER_CONVERSATION, 20));
+    tenantId = 900_000L + (System.nanoTime() % 100_000L);
+    memberId = 51L;
+    deviceId = "it-device-" + System.nanoTime();
+  }
+
+  @AfterEach
+  void tearDown() {
+    if (redis != null) {
+      redis.delete(
+          List.of(
+              OfflineMessageKey.of(tenantId, memberId, deviceId, CONVERSATION_ID),
+              OfflineMessageKey.of(tenantId, memberId, deviceId, CONVERSATION_ID + 1)));
+    }
+    if (factory != null) {
+      factory.destroy();
+    }
+  }
+
+  @Test
+  void appendStoresMessagesOrderedBySeqWithTtl() throws Exception {
+    store.append(tenantId, memberId, deviceId, message(CONVERSATION_ID, 3L, "third"));
+    store.append(tenantId, memberId, deviceId, message(CONVERSATION_ID, 1L, "first"));
+    store.append(tenantId, memberId, deviceId, message(CONVERSATION_ID, 2L, "second"));
+
+    List<OfflineMessage> saved = saved(CONVERSATION_ID);
+    assertThat(saved).extracting(OfflineMessage::seq).containsExactly(1L, 2L, 3L);
+    assertThat(saved).extracting(OfflineMessage::text).containsExactly("first", "second", "third");
+    Long ttl =
+        redis.getExpire(
+            OfflineMessageKey.of(tenantId, memberId, deviceId, CONVERSATION_ID),
+            TimeUnit.MILLISECONDS);
+    assertThat(ttl).isNotNull().isPositive().isLessThanOrEqualTo(TTL_MS);
+  }
+
+  @Test
+  void sameSeqOverwritesInsteadOfDuplicating() throws Exception {
+    store.append(tenantId, memberId, deviceId, message(CONVERSATION_ID, 5L, "first"));
+    store.append(tenantId, memberId, deviceId, message(CONVERSATION_ID, 5L, "second"));
+
+    List<OfflineMessage> saved = saved(CONVERSATION_ID);
+    assertThat(saved).hasSize(1);
+    assertThat(saved.get(0).text()).isEqualTo("second");
+  }
+
+  @Test
+  void trimsToNewestMessagesPerConversation() throws Exception {
+    for (long seq = 1; seq <= 5; seq++) {
+      store.append(tenantId, memberId, deviceId, message(CONVERSATION_ID, seq, "m-" + seq));
+    }
+
+    assertThat(saved(CONVERSATION_ID)).extracting(OfflineMessage::seq).containsExactly(3L, 4L, 5L);
+  }
+
+  @Test
+  void deleteRemovesOnlyAckedSeqsAndDropsEmptyKey() throws Exception {
+    for (long seq = 1; seq <= 3; seq++) {
+      store.append(tenantId, memberId, deviceId, message(CONVERSATION_ID, seq, "m-" + seq));
+    }
+
+    assertThat(store.delete(tenantId, memberId, deviceId, CONVERSATION_ID, List.of(2L)))
+        .isEqualTo(1L);
+    assertThat(saved(CONVERSATION_ID)).extracting(OfflineMessage::seq).containsExactly(1L, 3L);
+
+    assertThat(store.delete(tenantId, memberId, deviceId, CONVERSATION_ID, List.of(1L, 3L)))
+        .isEqualTo(2L);
+    assertThat(redis.hasKey(OfflineMessageKey.of(tenantId, memberId, deviceId, CONVERSATION_ID)))
+        .isFalse();
+  }
+
+  @Test
+  void deleteWithoutSeqsIsNoop() {
+    assertThat(store.delete(tenantId, memberId, deviceId, CONVERSATION_ID, List.of())).isZero();
+  }
+
+  private List<OfflineMessage> saved(long conversationId) throws Exception {
+    Set<String> payloads =
+        redis
+            .opsForZSet()
+            .range(OfflineMessageKey.of(tenantId, memberId, deviceId, conversationId), 0, -1);
+    assertThat(payloads).isNotNull();
+    List<OfflineMessage> messages = new java.util.ArrayList<>(payloads.size());
+    for (String payload : payloads) {
+      messages.add(objectMapper.readValue(payload, OfflineMessage.class));
+    }
+    return messages;
+  }
+
+  private static OfflineMessage message(long conversationId, long seq, String text) {
+    return new OfflineMessage(
+        "uuid-1|G|51",
+        "uuid-1",
+        Long.toString(conversationId),
+        "GROUP",
+        seq,
+        10L,
+        "cmid-" + seq,
+        "TEXT",
+        text,
+        "",
+        "",
+        0L,
+        "",
+        "",
+        100L,
+        200L);
+  }
+}

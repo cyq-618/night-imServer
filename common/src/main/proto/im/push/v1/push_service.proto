@@ -1,0 +1,95 @@
+syntax = "proto3";
+
+package im.push.v1;
+
+import "im/ws/v1/ws_protocol.proto";
+
+option java_multiple_files = true;
+option java_package = "com.nightim.common.proto.push.v1";
+option java_outer_classname = "PushServiceProto";
+
+// Dispatch -> Connect 的内部批量推送入口。每个 target 对应一台在线设备的一个连接，
+// Dispatch 已按 Connect 节点聚合，避免逐设备 RPC。
+service ConnectPushService {
+  rpc PushBatch(PushBatchRequest) returns (PushBatchResponse);
+}
+
+message PushBatchRequest {
+  // 目标 Connect 节点标识；Connect 校验不一致时全部返回 MISROUTED。
+  string node_id = 1;
+  repeated PushTarget targets = 2;
+}
+
+message PushTarget {
+  int64 tenant_id = 1;
+  int64 target_member_id = 2;
+  string device_id = 3;
+  string connection_id = 4;
+  PushMessage message = 5;
+}
+
+message PushMessage {
+  string copy_id = 1;
+  string message_id = 2;
+  string conversation_id = 3;
+  string conversation_type = 4;
+  int64 seq = 5;
+  int64 sender_member_id = 6;
+  string client_msg_id = 7;
+  im.ws.v1.MessageType type = 8;
+  string text = 9;
+  int64 client_timestamp = 10;
+  int64 server_timestamp = 11;
+  // 附件消息使用该引用；文本消息为空。内容由客户端凭 file_id 换下载 URL。
+  im.ws.v1.AttachmentRef attachment = 12;
+  // 撤回推送复用 PushBatch 通道：recalled=true 时 Connect 编 MESSAGE_RECALLED，
+  // 只读取 message_id/conversation_id/seq/operator_member_id/recalled_at，不读取正文。
+  bool recalled = 13;
+  int64 recalled_at = 14; // epoch millis
+  int64 operator_member_id = 15;
+}
+
+enum PushStatus {
+  PUSH_STATUS_UNSPECIFIED = 0;
+  // 消息已写入 Channel，不代表设备已接收或成员已读。
+  DELIVERED = 1;
+  // 连接不存在、已断开、身份不匹配或写缓冲已超限。
+  NOT_CONNECTED = 2;
+  // 请求投递到了错误的 Connect 节点。
+  MISROUTED = 3;
+}
+
+message PushResult {
+  string device_id = 1;
+  string connection_id = 2;
+  PushStatus status = 3;
+}
+
+message PushBatchResponse {
+  string node_id = 1;
+  repeated PushResult results = 2;
+}
+
+// Connect -> Dispatch 的客户端接收 ACK 上报入口。只用于删除该设备对应会话的
+// 离线副本，不代表已读，也不推进设备同步游标。
+service ClientAckService {
+  rpc ReportClientAck(ClientAckReport) returns (ClientAckResponse);
+}
+
+message ClientAckReport {
+  int64 tenant_id = 1;
+  int64 member_id = 2;
+  string device_id = 3;
+  repeated ClientAckItem items = 4;
+}
+
+message ClientAckItem {
+  string message_id = 1;
+  string conversation_id = 2;
+  int64 seq = 3;
+}
+
+message ClientAckResponse {
+  // 实际从离线缓存删除的条数；未命中或已删除不计入。
+  int32 removed = 1;
+}

@@ -1,0 +1,85 @@
+# night-imServer 基础告警规则（示例）。
+# 指标名对应 Micrometer/Prometheus 导出：Counter 以 _total 结尾，Gauge 不带。
+groups:
+  - name: night-im-availability
+    rules:
+      - alert: NightImServiceDown
+        expr: up{job=~"night-im-.*"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} 实例抓取失败"
+          description: "Prometheus 连续 1 分钟无法抓取 {{ $labels.instance }}，检查进程、端口和网络。"
+
+      - alert: NightImHttp5xxRateHigh
+        expr: sum by (job) (rate(http_server_requests_seconds_count{status=~"5.."}[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }} 5xx 速率偏高"
+          description: "近 5 分钟 5xx 请求速率超过 0.5/s，检查日志与下游依赖。"
+
+      - alert: NightImRateLimitRedisFallback
+        expr: increase(nightim_gateway_rate_limit_redis_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway 全局限流回退到本机计数"
+          description: "Redis 限流不可用，已在 30 秒内回退本机限流；检查 Redis 连接与网络。"
+
+      - alert: NightImConnectAuthFailuresHigh
+        expr: sum(rate(nightim_connect_auth_total{result="failure"}[5m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Connect AUTH 失败速率偏高"
+          description: "近 5 分钟 AUTH 失败超过 5/s，可能是客户端版本或 token 校验异常。"
+
+      - alert: NightImConnectConnectionRejected
+        expr: increase(nightim_connect_connections_rejected_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Connect 达到单节点连接上限"
+          description: "近 5 分钟存在因 max-connections 被拒绝的连接；检查节点容量与 netty.max-connections 配置，必要时扩容。"
+
+      - alert: NightImDispatchPushFailures
+        expr: sum(rate(nightim_dispatch_push_results_total{status="failed"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dispatch 推送失败"
+          description: "存在 PushBatch 失败目标，检查 Connect 节点状态与网络。"
+
+      - alert: NightImDispatchOfflineWriteFailures
+        expr: sum(rate(nightim_dispatch_offline_write_total{result="failure"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dispatch 离线副本写入失败"
+          description: "离线缓存写入失败，实时推送不受影响；检查 Redis 容量与连接。"
+
+      - alert: NightImDispatchAckFailures
+        expr: sum(rate(nightim_dispatch_ack_failures_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dispatch ACK 删除失败"
+          description: "客户端 ACK 已收到但离线副本删除失败，检查 Redis 与 Dispatch 日志。"
+
+      - alert: NightImDispatchMqBacklog
+        expr: nightim_dispatch_mq_local_backlog > 1000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dispatch MQ 本地积压"
+          description: "PushConsumer 本地待消费消息超过 1000 条且持续 10 分钟，检查消费线程与下游依赖。"

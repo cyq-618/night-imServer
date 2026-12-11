@@ -1,0 +1,78 @@
+spring:
+  application:
+    name: night-im-dispatch
+  main:
+    web-application-type: none
+  data:
+    redis:
+      # Presence 是路由缓存：Redis 不可用时本轮不推送，设备同步水位兜底。
+      host: ${NIGHT_IM_REDIS_HOST:127.0.0.1}
+      port: ${NIGHT_IM_REDIS_PORT:6379}
+      password: ${NIGHT_IM_REDIS_PASSWORD:}
+      database: ${NIGHT_IM_REDIS_DATABASE:0}
+      timeout: 1000ms
+      connect-timeout: 1000ms
+
+nightim:
+  nacos:
+    # 只做服务注册/发现，不做配置中心；关闭或 Nacos 不可用时回退 connect-nodes 配置。
+    enabled: ${NIGHT_IM_NACOS_ENABLED:false}
+    register-enabled: ${NIGHT_IM_NACOS_REGISTER_ENABLED:true}
+    discovery-enabled: ${NIGHT_IM_NACOS_DISCOVERY_ENABLED:true}
+    server-addr: ${NIGHT_IM_NACOS_SERVER_ADDR:}
+    namespace: ${NIGHT_IM_NACOS_NAMESPACE:}
+    group: ${NIGHT_IM_NACOS_GROUP:night-im}
+    username: ${NIGHT_IM_NACOS_USERNAME:}
+    password: ${NIGHT_IM_NACOS_PASSWORD:}
+    cluster: ${NIGHT_IM_NACOS_CLUSTER:DEFAULT}
+    instance-ip: ${NIGHT_IM_NACOS_INSTANCE_IP:}
+    service-name: night-im-dispatch
+    port: ${NIGHT_IM_DISPATCH_GRPC_PORT:9002}
+    metadata:
+      grpc-port: ${NIGHT_IM_DISPATCH_GRPC_PORT:9002}
+      metrics-port: ${NIGHT_IM_DISPATCH_METRICS_PORT:9102}
+  dispatch:
+    mq:
+      # 与 Message 发布端保持一致，默认关闭；本地联调显式打开。
+      enabled: ${NIGHT_IM_DISPATCH_MQ_ENABLED:false}
+      namesrv-addr: ${NIGHT_IM_MQ_NAMESRV:127.0.0.1:9876}
+      topic: ${NIGHT_IM_MQ_TOPIC:im-message-created}
+      recall-topic: ${NIGHT_IM_MQ_RECALL_TOPIC:im-message-recalled}
+      consumer-group: ${NIGHT_IM_DISPATCH_CONSUMER_GROUP:night-im-dispatch-consumer}
+      recall-consumer-group: ${NIGHT_IM_DISPATCH_RECALL_CONSUMER_GROUP:night-im-dispatch-recall-consumer}
+      consume-thread-min: 4
+      consume-thread-max: 16
+      retry-start-interval-ms: 30000
+    presence:
+      # SCAN 单次数量；成员在线设备很少，不需要大 count。
+      scan-count: 200
+      # 防御异常数据：单成员最多展开的设备数，超过截断并告警。
+      max-devices-per-member: 10
+    push:
+      # 单次 PushBatch 的目标连接上限，避免塞爆 Connect 写缓冲。
+      max-targets-per-batch: 100
+      deadline-ms: 2000
+    offline:
+      # 离线副本是可丢缓存；关闭后只做实时推送，离线设备什么都不写。
+      enabled: ${NIGHT_IM_DISPATCH_OFFLINE_ENABLED:true}
+      # 与离线同步有效期一致（30 天）。
+      ttl-ms: ${NIGHT_IM_DISPATCH_OFFLINE_TTL_MS:2592000000}
+      # 单设备单会话最多保留的最新条数，超出裁掉最旧的。
+      max-messages-per-conversation: ${NIGHT_IM_DISPATCH_OFFLINE_MAX_PER_CONVERSATION:500}
+      # 单成员最多读取的设备数，与 Connect 设备注册表上限保持一致。
+      max-devices-per-member: ${NIGHT_IM_DISPATCH_OFFLINE_MAX_DEVICES:20}
+    grpc:
+      # Connect 上报客户端 ACK 的内部入口，只应在内网开放。
+      port: ${NIGHT_IM_DISPATCH_GRPC_PORT:9002}
+    metrics:
+      # 离线写与 ACK 删除的周期增量日志；没有活动时静默。
+      log-interval-ms: ${NIGHT_IM_DISPATCH_METRICS_LOG_INTERVAL_MS:60000}
+      # 独立 HTTP 端口暴露 Prometheus /metrics 与 /health，不占用 gRPC 端口。
+      port: ${NIGHT_IM_DISPATCH_METRICS_PORT:9102}
+    # node_id -> Connect 内部 gRPC 地址。第一阶段不使用 Nacos，部署时由配置维护。
+    connect-nodes:
+      connect-local-1: ${NIGHT_IM_CONNECT_GRPC_ADDR:127.0.0.1:9001}
+
+logging:
+  level:
+    com.nightim: INFO

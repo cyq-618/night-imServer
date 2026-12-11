@@ -1,0 +1,112 @@
+server:
+  port: 8081
+  shutdown: graceful
+
+spring:
+  application:
+    name: night-im-gateway
+  lifecycle:
+    # 优雅停机最多等待 20 秒，覆盖进行中的 Core/Message 内部调用。
+    timeout-per-shutdown-phase: 20s
+  datasource:
+    url: ${NIGHT_IM_MYSQL_URL:jdbc:mysql://127.0.0.1:3306/night_im?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false}
+    username: ${NIGHT_IM_MYSQL_USERNAME}
+    password: ${NIGHT_IM_MYSQL_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      # 获取连接最多等 3 秒，与内部 REST 读超时对齐，避免请求线程长时间挂起。
+      connection-timeout: 3000
+      validation-timeout: 1000
+      max-lifetime: 1800000
+      keepalive-time: 60000
+  data:
+    redis:
+      # 只用于多实例共享限流计数；Redis 不可用时回退本机计数。
+      host: ${NIGHT_IM_REDIS_HOST:127.0.0.1}
+      port: ${NIGHT_IM_REDIS_PORT:6379}
+      password: ${NIGHT_IM_REDIS_PASSWORD:}
+      database: ${NIGHT_IM_REDIS_DATABASE:0}
+      timeout: 1000ms
+      connect-timeout: 1000ms
+  jackson:
+    default-property-inclusion: non_null
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+
+nightim:
+  nacos:
+    # 只做服务注册/发现，不做配置中心；关闭或 Nacos 不可用时回退下面的配置地址。
+    enabled: ${NIGHT_IM_NACOS_ENABLED:false}
+    register-enabled: ${NIGHT_IM_NACOS_REGISTER_ENABLED:true}
+    discovery-enabled: ${NIGHT_IM_NACOS_DISCOVERY_ENABLED:true}
+    server-addr: ${NIGHT_IM_NACOS_SERVER_ADDR:}
+    namespace: ${NIGHT_IM_NACOS_NAMESPACE:}
+    group: ${NIGHT_IM_NACOS_GROUP:night-im}
+    username: ${NIGHT_IM_NACOS_USERNAME:}
+    password: ${NIGHT_IM_NACOS_PASSWORD:}
+    cluster: ${NIGHT_IM_NACOS_CLUSTER:DEFAULT}
+    # 多网卡机器必须显式指定；留空取本机 hostname 解析出的地址。
+    instance-ip: ${NIGHT_IM_NACOS_INSTANCE_IP:}
+    service-name: night-im-gateway
+    port: ${server.port:8081}
+    metadata:
+      http-port: ${server.port:8081}
+  auth:
+    core-base-url: ${NIGHT_IM_CORE_BASE_URL:http://127.0.0.1:8083}
+    jwt:
+      # 开发密钥用 openssl 生成，禁止提交私钥；生产必须通过环境变量注入独立密钥。
+      private-key-path: ${NIGHT_IM_JWT_PRIVATE_KEY_PATH:deploy/dev/jwt/jwt-private.pem}
+      public-key-path: ${NIGHT_IM_JWT_PUBLIC_KEY_PATH:deploy/dev/jwt/jwt-public.pem}
+      issuer: night-im
+      audience: night-im-client
+      access-ttl: PT30M
+      refresh-ttl: P7D
+      selection-ttl: PT5M
+  message:
+    # 同步请求转发到 Message 内部 HTTP 入口；设备游标由客户端持有。
+    base-url: ${NIGHT_IM_MESSAGE_BASE_URL:http://127.0.0.1:8084}
+  gateway:
+    rate-limit:
+      # 单实例内存计数；多实例部署时每实例独立，只作兜底防护。
+      enabled: ${NIGHT_IM_GATEWAY_RATE_LIMIT_ENABLED:true}
+      login-per-minute-per-ip: ${NIGHT_IM_GATEWAY_LOGIN_LIMIT_PER_MINUTE:10}
+      api-per-second-per-ip: ${NIGHT_IM_GATEWAY_API_LIMIT_PER_SECOND:100}
+      max-keys: ${NIGHT_IM_GATEWAY_RATE_LIMIT_MAX_KEYS:10000}
+      # 开启后使用 Redis 做多实例共享计数；Redis 异常时自动回退本机计数。
+      distributed-enabled: ${NIGHT_IM_GATEWAY_RATE_LIMIT_DISTRIBUTED:true}
+      # 只有来自这些 IP 的请求才采信 X-Forwarded-For / X-Real-IP，填 LB/WAF 地址，逗号分隔。
+      trusted-proxies: ${NIGHT_IM_GATEWAY_TRUSTED_PROXIES:}
+
+management:
+  prometheus:
+    metrics:
+      export:
+        enabled: true
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: never
+  health:
+    redis:
+      # Redis 只用于限流计数，故障时回退本机限流，不能把 Gateway 标记为 DOWN。
+      enabled: false
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  level:
+    com.nightim: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %5p [%X{requestId:-}] [%15.15t] %-40.40logger{39} : %m%n"
