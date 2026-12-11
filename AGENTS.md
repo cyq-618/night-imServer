@@ -4,7 +4,7 @@
 
 - 唯一权威设计：`tob_im_architecture_design_reviewed_2026-11-28.md`；与它冲突时先停下报告，不要改代码。
 - 阅读顺序：本文件 → 改动模块的 `AGENTS.md` → 设计文档对应章节。
-- 能自动检查的规则不在这里重复：`common/src/test/java/com/nightim/common/guard/` 下的守卫测试与 `.github/workflows/ci.yml` 已覆盖字段注入、控制台输出、裸线程池与无界队列、`@Transactional` 位置、唯一键、已读表形状、禁副本表、命令 14、禁 Spring Cloud、迁移命名、yaml 明文密钥 / 内网 IP、日志字符串拼接、模块依赖方向、编译与测试。
+- 能自动检查的规则不在这里重复：`common/src/test/java/com/nightim/common/guard/` 下的守卫测试已覆盖字段注入、控制台输出、裸线程池与无界队列、`@Transactional` 位置、唯一键、已读表形状、禁副本表、命令 14、禁 Spring Cloud、迁移命名、yaml 明文密钥 / 内网 IP、日志字符串拼接、模块依赖方向。GitHub Actions 暂时停用，配置保留在 `.github/workflows/ci.yml.disabled`。
 
 ## 判断性铁律（自动化抓不到，必须遵守）
 
