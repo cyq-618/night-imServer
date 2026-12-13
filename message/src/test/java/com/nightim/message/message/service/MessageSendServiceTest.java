@@ -114,6 +114,26 @@ class MessageSendServiceTest {
   }
 
   @Test
+  void duplicateRetryStillMatchesWhenIdsExceedIntegerCacheRange() {
+    // tenantId/senderMemberId 是 Long 包装类型，超 127 后用 == 比较引用会恒为 false；
+    // 这里用真实大 ID 验证幂等命中依赖值相等而非引用相等。
+    SendMessageCommand command =
+        new SendMessageCommand(
+            100001L, 100010L, "dev-1", 200L, "cmid-1", MessageType.TEXT, "hello", null, 0L);
+    ImMessage existing = persisted(999L, 88L);
+    existing.setTenantId(100001L);
+    existing.setSenderMemberId(100010L);
+    when(messageMapper.selectByClientMsgId("cmid-1")).thenReturn(existing);
+
+    SendMessageResult result = service.send(command);
+
+    assertThat(result.status()).isEqualTo(SendAckStatus.DUPLICATE);
+    assertThat(result.messageId()).isNull();
+    assertThat(result.seq()).isZero();
+    verifyNoInteractions(persistenceService, expansionService);
+  }
+
+  @Test
   void rejectsClientMsgIdOwnedByAnotherSender() {
     SendMessageCommand command = command("cmid-1");
     ImMessage existing = persisted(999L, 88L);

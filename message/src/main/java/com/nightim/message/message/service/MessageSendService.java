@@ -14,6 +14,7 @@ import com.nightim.message.message.entity.ImMessage;
 import com.nightim.message.message.mapper.ImMessageMapper;
 import com.nightim.message.search.service.MessageSearchIndexService;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
@@ -187,10 +188,8 @@ public class MessageSendService {
 
   /** 已有记录且租户与发送者一致时返回 DUPLICATE，否则视为 clientMsgId 被他人占用而拒绝。 */
   private SendMessageResult duplicateOrConflict(ImMessage existing, SendMessageCommand command) {
-    if (existing.getTenantId() != null
-        && existing.getTenantId() == command.tenantId()
-        && existing.getSenderMemberId() != null
-        && existing.getSenderMemberId() == command.senderMemberId()) {
+    if (Objects.equals(existing.getTenantId(), command.tenantId())
+        && Objects.equals(existing.getSenderMemberId(), command.senderMemberId())) {
       return new SendMessageResult(
           SendAckStatus.DUPLICATE,
           command.clientMsgId(),
