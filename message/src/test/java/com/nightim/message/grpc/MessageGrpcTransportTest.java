@@ -31,7 +31,7 @@ class MessageGrpcTransportTest {
 
     Server server =
         NettyServerBuilder.forPort(0)
-            .addService(new MessageGrpcService(sendService))
+            .addService(new MessageGrpcService(sendService, mock(SendMetrics.class)))
             .build()
             .start();
     ManagedChannel channel =

@@ -1,6 +1,8 @@
 package com.nightim.gateway.search;
 
 import com.nightim.common.api.ApiResponse;
+import com.nightim.common.error.BusinessException;
+import com.nightim.common.error.CommonErrorCode;
 import com.nightim.gateway.auth.AuthContext;
 import com.nightim.gateway.auth.AuthContextHolder;
 import com.nightim.gateway.search.dto.MessageSearchRequest;
@@ -27,6 +29,10 @@ public class MessageSearchController {
   public ApiResponse<MessageSearchResponse> search(
       @RequestBody(required = false) MessageSearchRequest request) {
     AuthContext context = AuthContextHolder.require();
+    if (request == null) {
+      // 空请求体会导致下游 RestClient.body(null) 抛 NPE，这里显式拒绝为参数错误。
+      throw new BusinessException(CommonErrorCode.INVALID_ARGUMENT);
+    }
     return ApiResponse.ok(searchClient.search(context.tenantId(), context.memberId(), request));
   }
 }

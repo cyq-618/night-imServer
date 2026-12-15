@@ -21,7 +21,7 @@ import org.junit.jupiter.api.Test;
 class RepositoryGuardTest {
 
   private static final List<String> MODULES =
-      List.of("common", "gateway", "core", "message", "dispatch", "connect");
+      List.of("common", "gateway", "message", "dispatch", "connect");
 
   private static final Pattern FIELD_INJECTION = Pattern.compile("@Autowired");
   private static final Pattern CONSOLE_LOGGING = Pattern.compile("System\\.out|printStackTrace");
@@ -206,8 +206,116 @@ class RepositoryGuardTest {
     assertThat(violations).as("项目不引入 Spring Cloud 全家桶").isEmpty();
   }
 
+  @Test
+  void dispatchDoesNotDependOnCoreOrMessage() throws IOException {
+    assertThat(foreignImports("dispatch"))
+        .as("Dispatch 不查群成员表、不做消息持久化，禁止依赖 core/message")
+        .isEmpty();
+  }
+
+  @Test
+  void connectDoesNotDependOnCoreOrMessage() throws IOException {
+    assertThat(foreignImports("connect")).as("Connect 不直接操作核心业务表，禁止依赖 core/message").isEmpty();
+  }
+
+  @Test
+  void gatewayDoesNotDependOnCoreOrMessage() throws IOException {
+    assertThat(foreignImports("gateway")).as("Gateway 不是反向代理、不直接读写消息/会话表，核心调用走 HTTP").isEmpty();
+  }
+
+  @Test
+  void coreTransactionalMustUseCoreTransactionManager() throws IOException {
+    List<String> violations = new ArrayList<>();
+    Path coreRoot = repoRoot().resolve("message/src/main/java/com/nightim/core");
+    if (Files.isDirectory(coreRoot)) {
+      try (Stream<Path> stream = Files.walk(coreRoot)) {
+        for (Path path : stream.filter(p -> p.toString().endsWith(".java")).toList()) {
+          List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+          String relative = repoRoot().relativize(path).toString().replace('\\', '/');
+          for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            if (line.matches("^\\s*@Transactional\\b.*")
+                && !line.contains("coreTransactionManager")) {
+              violations.add(relative + ":" + (i + 1) + ": " + line.trim());
+            }
+          }
+        }
+      }
+    }
+    assertThat(violations)
+        .as("core 的 @Transactional 必须显式绑定 coreTransactionManager（独立连接池）")
+        .isEmpty();
+  }
+
+  @Test
+  void mapperScanMustSpecifyAnnotationClass() throws IOException {
+    String app =
+        read(
+            repoRoot()
+                .resolve("message/src/main/java/com/nightim/message/MessageApplication.java"));
+    assertThat(app).as("@MapperScan 必须指定 annotationClass，避免误扫非 mapper 接口").contains("@MapperScan");
+    assertThat(app).contains("annotationClass");
+  }
+
+  @Test
+  void presenceV2ReadPathHasNoScanKeysOrHscan() throws IOException {
+    Pattern forbidden =
+        Pattern.compile(
+            "\\.scan\\s*\\(|ScanOptions|\\.keys\\s*\\(|\\.hScan\\s*\\(|\\.hscan\\s*\\(");
+    List<String> targets =
+        List.of(
+            "dispatch/src/main/java/com/nightim/dispatch/presence/RedisPresenceRouteLocator.java",
+            "dispatch/src/main/java/com/nightim/dispatch/presence/PresenceHashParser.java",
+            "dispatch/src/main/java/com/nightim/dispatch/device/RedisDeviceRegistryReader.java");
+    List<String> violations = new ArrayList<>();
+    for (String target : targets) {
+      Path path = repoRoot().resolve(target);
+      List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+      for (int i = 0; i < lines.size(); i++) {
+        if (forbidden.matcher(lines.get(i)).find()) {
+          violations.add(target + ":" + (i + 1) + ": " + lines.get(i).trim());
+        }
+      }
+    }
+    assertThat(violations)
+        .as("V2 读取路径禁止 SCAN / KEYS / HSCAN，旧扫描只允许隔离在 LegacyPresenceScanner")
+        .isEmpty();
+  }
+
+  @Test
+  void presenceV2KeyUsesVersionPrefix() throws IOException {
+    String key =
+        read(
+            repoRoot()
+                .resolve("common/src/main/java/com/nightim/common/presence/PresenceKey.java"));
+    assertThat(key).contains("PREFIX_V2 = PREFIX + \"v2:\"");
+    assertThat(key).contains("memberKeyV2(long tenantId, long memberId)");
+  }
+
   private static String read(Path path) throws IOException {
     return Files.readString(path, StandardCharsets.UTF_8);
+  }
+
+  private static List<String> foreignImports(String module) throws IOException {
+    List<String> violations = new ArrayList<>();
+    Path source = repoRoot().resolve(module).resolve("src/main/java");
+    if (!Files.isDirectory(source)) {
+      return violations;
+    }
+    try (Stream<Path> stream = Files.walk(source)) {
+      for (Path path : stream.filter(p -> p.toString().endsWith(".java")).toList()) {
+        List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+        String relative = repoRoot().relativize(path).toString().replace('\\', '/');
+        for (int i = 0; i < lines.size(); i++) {
+          String line = lines.get(i);
+          if (line.startsWith("import com.nightim.core")
+              || line.startsWith("import com.nightim.message")) {
+            violations.add(relative + ":" + (i + 1) + ": " + line.trim());
+          }
+        }
+      }
+    }
+    return violations;
   }
 
   private static boolean isAllowedPoolOwner(String path) {

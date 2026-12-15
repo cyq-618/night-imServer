@@ -1,6 +1,6 @@
 package com.nightim.common.presence;
 
-/** 设备当前在线路由快照。expireAt 只是观测信息，真正的过期由 Redis Key TTL 兜底。 */
+/** 设备当前在线路由快照。V1 的 expireAt 只是观测信息，过期由 Redis Key TTL 兜底；V2 读侧必须按 expireAt > nowMs 过滤。 */
 public record PresenceRoute(
     /** 租户 ID。 */
     long tenantId,

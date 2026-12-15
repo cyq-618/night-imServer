@@ -32,6 +32,7 @@ import com.nightim.connect.config.ConnectProperties;
 import com.nightim.connect.error.WsErrorCode;
 import com.nightim.connect.message.MessageSender;
 import com.nightim.connect.metrics.ConnectMetrics;
+import com.nightim.connect.metrics.ConnectPerfMetrics;
 import com.nightim.connect.presence.PresenceStore;
 import com.nightim.connect.read.ReadReceiptPublisher;
 import io.netty.buffer.ByteBufUtil;
@@ -78,8 +79,9 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
   private final ReadReceiptPublisher readReceiptPublisher;
   private final ChannelGroup channels;
   private final ConnectMetrics metrics;
+  private final ConnectPerfMetrics perfMetrics;
 
-  /** 创建帧处理器并保存转发所需依赖。 */
+  /** 创建帧处理器并保存转发所需依赖（默认不带 D02 阶段耗时指标）。 */
   public WsFrameHandler(
       ConnectProperties properties,
       JwtVerifier jwtVerifier,
@@ -91,6 +93,33 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
       ReadReceiptPublisher readReceiptPublisher,
       ChannelGroup channels,
       ConnectMetrics metrics) {
+    this(
+        properties,
+        jwtVerifier,
+        messageSender,
+        connectionGuard,
+        presenceStore,
+        connectionRegistry,
+        ackReporter,
+        readReceiptPublisher,
+        channels,
+        metrics,
+        ConnectPerfMetrics.noop());
+  }
+
+  /** 创建带发送转发、gRPC 调用与 WebSocket 写耗时指标的帧处理器。 */
+  public WsFrameHandler(
+      ConnectProperties properties,
+      JwtVerifier jwtVerifier,
+      MessageSender messageSender,
+      ConnectionGuard connectionGuard,
+      PresenceStore presenceStore,
+      ConnectionRegistry connectionRegistry,
+      AckReporter ackReporter,
+      ReadReceiptPublisher readReceiptPublisher,
+      ChannelGroup channels,
+      ConnectMetrics metrics,
+      ConnectPerfMetrics perfMetrics) {
     this.properties = properties;
     this.jwtVerifier = jwtVerifier;
     this.messageSender = messageSender;
@@ -101,6 +130,7 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
     this.readReceiptPublisher = readReceiptPublisher;
     this.channels = channels;
     this.metrics = metrics;
+    this.perfMetrics = perfMetrics == null ? ConnectPerfMetrics.noop() : perfMetrics;
   }
 
   /** 新连接建立：初始化会话、按 IP 限流与未认证名额，超限直接关闭，并启动首帧鉴权超时。 */
@@ -160,6 +190,7 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
   /** 帧入口：仅接受二进制帧，解析后按命令分发；未认证的非 AUTH 帧计入失败次数。 */
   @Override
   protected void channelRead0(ChannelHandlerContext ctx, WebSocketFrame frame) {
+    long receivedNanos = System.nanoTime();
     if (frame instanceof TextWebSocketFrame) {
       writeError(ctx, null, CommonErrorCode.INVALID_ARGUMENT, "只接受二进制帧");
       ctx.close();
@@ -200,7 +231,7 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
         renewPresence(session);
         writePong(ctx, envelope);
       }
-      case SEND_MESSAGE -> handleSendMessage(ctx, session, envelope);
+      case SEND_MESSAGE -> handleSendMessage(ctx, session, envelope, receivedNanos);
       case CLIENT_ACK -> handleClientAck(ctx, session, envelope);
       case READ_RECEIPT_BATCH -> handleReadReceiptBatch(ctx, session, envelope);
       default ->
@@ -282,7 +313,7 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
 
   /** 校验会话、类型与长度并限流后异步转发 Message，成功/失败都回 SEND_ACK。 */
   private void handleSendMessage(
-      ChannelHandlerContext ctx, WsSession session, WsEnvelope envelope) {
+      ChannelHandlerContext ctx, WsSession session, WsEnvelope envelope, long receivedNanos) {
     SendMessageRequest request = envelope.getSendMessage();
     String requestId = envelope.getRequestId();
     String clientMsgId = envelope.getClientMsgId();
@@ -328,29 +359,51 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
     }
 
     ConnectionIdentity identity = session.identity();
-    ListenableFuture<SendMessageGrpcResponse> future =
-        messageSender.send(
-            identity.tenantId(),
-            identity.memberId(),
-            identity.deviceId(),
-            request.getConversationId(),
-            clientMsgId,
-            request.getType(),
-            text,
-            fileId,
-            envelope.getTimestamp());
+    final ListenableFuture<SendMessageGrpcResponse> future;
+    long forwardStart = System.nanoTime();
+    perfMetrics.receivedToForward(forwardStart - receivedNanos);
+    final long grpcStart = forwardStart;
+    try {
+      future =
+          messageSender.send(
+              identity.tenantId(),
+              identity.memberId(),
+              identity.deviceId(),
+              request.getConversationId(),
+              clientMsgId,
+              request.getType(),
+              text,
+              fileId,
+              envelope.getTimestamp());
+    } catch (RuntimeException e) {
+      perfMetrics.grpcDuration(false, System.nanoTime() - grpcStart);
+      // 通道获取失败是单条消息的可重试错误，不能放大成整条连接被断开。
+      log.warn(
+          "SendMessage channel unavailable: connectionId={}, error={}",
+          session.connectionId(),
+          e.toString());
+      writeSendAckError(
+          ctx,
+          requestId,
+          clientMsgId,
+          request.getConversationId(),
+          CommonErrorCode.SERVICE_UNAVAILABLE);
+      return;
+    }
     Futures.addCallback(
         future,
         new FutureCallback<>() {
           /** 转发成功时回 SEND_ACK。 */
           @Override
           public void onSuccess(SendMessageGrpcResponse result) {
+            perfMetrics.grpcDuration(true, System.nanoTime() - grpcStart);
             writeSendAck(ctx, requestId, clientMsgId, result);
           }
 
           /** 转发失败且连接仍活时回可重试的 SEND_ACK。 */
           @Override
           public void onFailure(Throwable error) {
+            perfMetrics.grpcDuration(false, System.nanoTime() - grpcStart);
             if (!ctx.channel().isActive()) {
               return;
             }
@@ -523,7 +576,8 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
             .setCommand(Command.READ_RECEIPT_ACK)
             .setReadReceiptAck(
                 ReadReceiptAck.newBuilder().setAcceptedCount(Math.max(0, acceptedCount)))
-            .build());
+            .build(),
+        ConnectPerfMetrics.WriteKind.READ_RECEIPT_ACK);
   }
 
   /** 首帧鉴权超时：仍未认证则回 AUTH_TIMEOUT 并关闭连接。 */
@@ -584,10 +638,8 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
     }
     write(
         ctx,
-        baseEnvelope(requestId, null)
-            .setCommand(Command.AUTH_RESULT)
-            .setAuthResult(result)
-            .build());
+        baseEnvelope(requestId, null).setCommand(Command.AUTH_RESULT).setAuthResult(result).build(),
+        ConnectPerfMetrics.WriteKind.AUTH);
   }
 
   /** 回复 PONG 并携带服务端时间戳。 */
@@ -598,7 +650,8 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
         baseEnvelope(request.getRequestId(), null)
             .setCommand(Command.PONG)
             .setPong(Pong.newBuilder().setServerTimestamp(now))
-            .build());
+            .build(),
+        ConnectPerfMetrics.WriteKind.PONG);
   }
 
   /** 回 SEND_ACK 并记发送结果指标；连接已失效则静默丢弃。 */
@@ -629,7 +682,8 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
     }
     write(
         ctx,
-        baseEnvelope(requestId, clientMsgId).setCommand(Command.SEND_ACK).setSendAck(ack).build());
+        baseEnvelope(requestId, clientMsgId).setCommand(Command.SEND_ACK).setSendAck(ack).build(),
+        ConnectPerfMetrics.WriteKind.ACK);
   }
 
   /** 回错误的 SEND_ACK，复用请求中的 requestId、clientMsgId 与会话 ID。 */
@@ -663,7 +717,8 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
             .build();
     write(
         ctx,
-        baseEnvelope(requestId, clientMsgId).setCommand(Command.SEND_ACK).setSendAck(ack).build());
+        baseEnvelope(requestId, clientMsgId).setCommand(Command.SEND_ACK).setSendAck(ack).build(),
+        ConnectPerfMetrics.WriteKind.ACK);
   }
 
   /** 回 CLIENT_ACK_RESULT，带回接收与删除条数，失败时附错误信息。 */
@@ -688,7 +743,8 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
         baseEnvelope(requestId, null)
             .setCommand(Command.CLIENT_ACK_RESULT)
             .setClientAckResult(result)
-            .build());
+            .build(),
+        ConnectPerfMetrics.WriteKind.CLIENT_ACK);
   }
 
   /** 回 ERROR 帧，重试等待时间默认 0 毫秒。 */
@@ -711,7 +767,10 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
             .setRetryable(errorCode.retryable())
             .setRetryAfterMs(retryAfterMs)
             .build();
-    write(ctx, baseEnvelope(requestId, null).setCommand(Command.ERROR).setError(error).build());
+    write(
+        ctx,
+        baseEnvelope(requestId, null).setCommand(Command.ERROR).setError(error).build(),
+        ConnectPerfMetrics.WriteKind.ERROR);
   }
 
   /** 发送 KICK 帧并携带下线原因。 */
@@ -721,7 +780,8 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
         baseEnvelope(null, null)
             .setCommand(Command.KICK)
             .setKick(Kick.newBuilder().setReason(reason))
-            .build());
+            .build(),
+        ConnectPerfMetrics.WriteKind.KICK);
   }
 
   /** 构造带协议版本与时间戳的信封构造器，按需填 ID。 */
@@ -750,9 +810,15 @@ public class WsFrameHandler extends SimpleChannelInboundHandler<WebSocketFrame> 
 
   /** 写出二进制帧；写缓冲越过高水位时直接关闭，避免慢客户端拖垮 EventLoop。 */
   private static void write(ChannelHandlerContext ctx, WsEnvelope envelope) {
+    write(ctx, envelope, ConnectPerfMetrics.WriteKind.OTHER);
+  }
+
+  /** 写出二进制帧并标记写类别，供出站处理器拆分队列等待与写出耗时。 */
+  private static void write(ChannelHandlerContext ctx, WsEnvelope envelope, String kind) {
     if (!ctx.channel().isActive()) {
       return;
     }
+    WsWriteTrace.mark(ctx.channel(), kind);
     ctx.writeAndFlush(new BinaryWebSocketFrame(Unpooled.wrappedBuffer(envelope.toByteArray())));
     if (!ctx.channel().isWritable()) {
       // 写缓冲超过高水位：慢客户端直接断开，避免拖垮 EventLoop。

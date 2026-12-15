@@ -38,7 +38,8 @@ class MessagePersistenceServiceTest {
           conversationMapper,
           attachmentMapper,
           readCursorService,
-          new ObjectMapper());
+          new ObjectMapper(),
+          com.nightim.message.metrics.MessagePerfMetrics.noop());
 
   @Test
   void allocatesNextSeqAndUpdatesConversationInOneTransaction() {

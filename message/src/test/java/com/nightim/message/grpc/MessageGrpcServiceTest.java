@@ -25,7 +25,8 @@ import org.mockito.ArgumentCaptor;
 class MessageGrpcServiceTest {
 
   private final MessageSendService sendService = mock(MessageSendService.class);
-  private final MessageGrpcService service = new MessageGrpcService(sendService);
+  private final SendMetrics sendMetrics = mock(SendMetrics.class);
+  private final MessageGrpcService service = new MessageGrpcService(sendService, sendMetrics);
 
   @Test
   void mapsOkResultBackToCaller() {

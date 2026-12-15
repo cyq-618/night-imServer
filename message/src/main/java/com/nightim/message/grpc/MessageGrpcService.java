@@ -14,6 +14,7 @@ import com.nightim.message.message.dto.SendMessageCommand;
 import com.nightim.message.message.dto.SendMessageResult;
 import com.nightim.message.message.service.MessageSendService;
 import io.grpc.stub.StreamObserver;
+import java.time.Duration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -25,24 +26,32 @@ public class MessageGrpcService extends MessageServiceGrpc.MessageServiceImplBas
   private static final Logger log = LoggerFactory.getLogger(MessageGrpcService.class);
 
   private final MessageSendService sendService;
+  private final SendMetrics sendMetrics;
 
   /** 创建发送 gRPC 服务。 */
-  public MessageGrpcService(MessageSendService sendService) {
+  public MessageGrpcService(MessageSendService sendService, SendMetrics sendMetrics) {
     this.sendService = sendService;
+    this.sendMetrics = sendMetrics;
   }
 
   /** Connect 发送入口：可预期失败转成 REJECTED/RETRYABLE 响应，不抛成 gRPC 传输错误。 */
   @Override
   public void sendMessage(
       SendMessageGrpcRequest request, StreamObserver<SendMessageGrpcResponse> observer) {
+    long start = System.nanoTime();
     try {
       SendMessageResult result = sendService.send(command(request));
+      sendMetrics.record(result.status(), elapsed(start));
       observer.onNext(okResponse(result));
       observer.onCompleted();
     } catch (BusinessException e) {
+      sendMetrics.record(
+          e.errorCode().retryable() ? SendAckStatus.RETRYABLE : SendAckStatus.REJECTED,
+          elapsed(start));
       observer.onNext(errorResponse(request, e.errorCode(), e.getMessage()));
       observer.onCompleted();
     } catch (RuntimeException e) {
+      sendMetrics.internalError(elapsed(start));
       // 不打印正文与 token；只保留可定位的失败摘要。
       log.warn(
           "SendMessage failed: tenantId={}, conversationId={}, error={}",
@@ -54,6 +63,11 @@ public class MessageGrpcService extends MessageServiceGrpc.MessageServiceImplBas
               request, CommonErrorCode.INTERNAL_ERROR, CommonErrorCode.INTERNAL_ERROR.message()));
       observer.onCompleted();
     }
+  }
+
+  /** 计算自起点起的纳秒耗时。 */
+  private static Duration elapsed(long startNanos) {
+    return Duration.ofNanos(System.nanoTime() - startNanos);
   }
 
   /** 把 gRPC 请求转换为发送命令。 */

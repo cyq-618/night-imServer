@@ -12,11 +12,15 @@ import com.nightim.common.proto.ws.v1.AttachmentRef;
 import com.nightim.common.proto.ws.v1.MessageType;
 import com.nightim.dispatch.config.DispatchProperties;
 import com.nightim.dispatch.device.DeviceRegistryReader;
+import com.nightim.dispatch.metrics.DispatchPerfMetrics;
+import com.nightim.dispatch.metrics.PresenceReadMetrics;
 import com.nightim.dispatch.offline.OfflineMessageWriter;
+import com.nightim.dispatch.presence.BatchResult;
 import com.nightim.dispatch.presence.PresenceRouteLocator;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -24,10 +28,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 投递编排：事件 == 一片目标成员（分片扇出）。先展开片内成员，逐成员查全部在线设备， 按 Connect 节点聚合，再把每个节点内不超过上限的目标合并成一次 PushBatch。
+ * 投递编排：事件 == 一片目标成员（分片扇出）。先去重并按分片预取路由与设备注册表，再展开在线目标按 Connect 节点聚合，最后把每个节点内不超过上限的目标合并成一次 PushBatch。
  *
  * <p>离线设备（无 Presence 路由）以及实时推送返回 NOT_CONNECTED / 未配置节点 / RPC 失败的目标，写入该设备的离线副本；DELIVERED
- * 不写。这里只决定"怎么送达"： 不查群成员表、不重新计算接收范围。旧格式事件只有 targetMemberId 时按单成员兼容处理。
+ * 不写。这里只决定「怎么送达」：不查群成员表、不重新计算接收范围。旧格式事件只有 targetMemberId 时按单成员兼容处理。
+ *
+ * <p>批量读取失败或结果不完整的成员不会伪造为离线：失败成员跳过本轮，部分损坏/截断成员只推送确认有效的路由并跳过离线差集。
  */
 public class PushDispatcher {
 
@@ -41,8 +47,11 @@ public class PushDispatcher {
   private final OfflineMessageWriter offlineWriter;
   private final int maxTargetsPerBatch;
   private final CopyDeduplicator deduplicator;
+  private final DispatchProperties.Presence presence;
+  private final PresenceReadMetrics metrics;
+  private final DispatchPerfMetrics perfMetrics;
 
-  /** 创建投递编排器。 */
+  /** 创建默认 V1 读取、非批量且不带指标记录的投递编排器。 */
   public PushDispatcher(
       PresenceRouteLocator routeLocator,
       PushClient pushClient,
@@ -55,10 +64,56 @@ public class PushDispatcher {
         deviceRegistry,
         offlineWriter,
         push.maxTargetsPerBatch(),
-        new CopyDeduplicator(DEDUP_CAPACITY));
+        new CopyDeduplicator(DEDUP_CAPACITY),
+        DispatchProperties.Presence.defaults(),
+        PresenceReadMetrics.noop(),
+        DispatchPerfMetrics.noop());
   }
 
-  /** 创建带自定义去重集合的投递编排器。 */
+  /** 创建带读取模式、批量大小、影子对照与指标记录的投递编排器（不含 D02 分片/推送专项指标）。 */
+  public PushDispatcher(
+      PresenceRouteLocator routeLocator,
+      PushClient pushClient,
+      DeviceRegistryReader deviceRegistry,
+      OfflineMessageWriter offlineWriter,
+      DispatchProperties.Push push,
+      DispatchProperties.Presence presence,
+      PresenceReadMetrics metrics) {
+    this(
+        routeLocator,
+        pushClient,
+        deviceRegistry,
+        offlineWriter,
+        push.maxTargetsPerBatch(),
+        new CopyDeduplicator(DEDUP_CAPACITY),
+        presence,
+        metrics,
+        DispatchPerfMetrics.noop());
+  }
+
+  /** 创建带读取模式、批量大小、影子对照与完整指标的投递编排器。 */
+  public PushDispatcher(
+      PresenceRouteLocator routeLocator,
+      PushClient pushClient,
+      DeviceRegistryReader deviceRegistry,
+      OfflineMessageWriter offlineWriter,
+      DispatchProperties.Push push,
+      DispatchProperties.Presence presence,
+      PresenceReadMetrics metrics,
+      DispatchPerfMetrics perfMetrics) {
+    this(
+        routeLocator,
+        pushClient,
+        deviceRegistry,
+        offlineWriter,
+        push.maxTargetsPerBatch(),
+        new CopyDeduplicator(DEDUP_CAPACITY),
+        presence,
+        metrics,
+        perfMetrics);
+  }
+
+  /** 创建带自定义去重集合的投递编排器（测试用）。 */
   PushDispatcher(
       PresenceRouteLocator routeLocator,
       PushClient pushClient,
@@ -66,43 +121,73 @@ public class PushDispatcher {
       OfflineMessageWriter offlineWriter,
       int maxTargetsPerBatch,
       CopyDeduplicator deduplicator) {
+    this(
+        routeLocator,
+        pushClient,
+        deviceRegistry,
+        offlineWriter,
+        maxTargetsPerBatch,
+        deduplicator,
+        DispatchProperties.Presence.defaults(),
+        PresenceReadMetrics.noop(),
+        DispatchPerfMetrics.noop());
+  }
+
+  /** 全量构造器。 */
+  PushDispatcher(
+      PresenceRouteLocator routeLocator,
+      PushClient pushClient,
+      DeviceRegistryReader deviceRegistry,
+      OfflineMessageWriter offlineWriter,
+      int maxTargetsPerBatch,
+      CopyDeduplicator deduplicator,
+      DispatchProperties.Presence presence,
+      PresenceReadMetrics metrics,
+      DispatchPerfMetrics perfMetrics) {
     this.routeLocator = routeLocator;
     this.pushClient = pushClient;
     this.deviceRegistry = deviceRegistry;
     this.offlineWriter = offlineWriter;
     this.maxTargetsPerBatch = maxTargetsPerBatch;
     this.deduplicator = deduplicator;
+    this.presence = presence == null ? DispatchProperties.Presence.defaults() : presence;
+    this.metrics = metrics == null ? PresenceReadMetrics.noop() : metrics;
+    this.perfMetrics = perfMetrics == null ? DispatchPerfMetrics.noop() : perfMetrics;
   }
 
-  /** 处理一个 MQ 批次：按 copyId 去重、展开片内成员、逐成员路由，最后按 Connect 节点批量推送。 */
+  /** 处理一个 MQ 批次：按 copyId 去重、展开片内成员、按块预取路由与设备，最后按 Connect 节点批量推送。 */
   public DispatchSummary dispatch(List<MessageCreatedEvent> events) {
     Counters counters = new Counters();
     Map<String, List<PushTarget>> byNode = new LinkedHashMap<>();
+    try (PresenceReadMetrics.Scope ignored = metrics.withOp("message")) {
+      List<PendingEvent> pending = new ArrayList<>();
+      for (MessageCreatedEvent event : events) {
+        if (!deduplicator.markIfNew(event.copyId())) {
+          counters.duplicates++;
+          continue;
+        }
+        MessageType type = protoType(event.msgType());
+        if (type == null) {
+          counters.unsupported++;
+          continue;
+        }
+        List<Long> targetMemberIds = distinctMemberIds(event.effectiveTargetMemberIds());
+        if (targetMemberIds.isEmpty()) {
+          counters.unsupported++;
+          log.warn(
+              "MessageCreated event without target members dropped: copyId={}", event.copyId());
+          continue;
+        }
+        pending.add(new PendingEvent(event, message(event, type), targetMemberIds));
+      }
 
-    for (MessageCreatedEvent event : events) {
-      if (!deduplicator.markIfNew(event.copyId())) {
-        counters.duplicates++;
-        continue;
+      for (PendingEvent item : pending) {
+        dispatchEvent(item, byNode, counters);
       }
-      MessageType type = protoType(event.msgType());
-      if (type == null) {
-        counters.unsupported++;
-        continue;
-      }
-      List<Long> targetMemberIds = event.effectiveTargetMemberIds();
-      if (targetMemberIds.isEmpty()) {
-        counters.unsupported++;
-        log.warn("MessageCreated event without target members dropped: copyId={}", event.copyId());
-        continue;
-      }
-      PushMessage message = message(event, type);
-      for (Long targetMemberId : targetMemberIds) {
-        dispatchMember(event, targetMemberId, message, byNode, counters);
-      }
-    }
 
-    for (Map.Entry<String, List<PushTarget>> entry : byNode.entrySet()) {
-      pushNode(entry.getKey(), entry.getValue(), counters);
+      for (Map.Entry<String, List<PushTarget>> entry : byNode.entrySet()) {
+        pushNode(entry.getKey(), entry.getValue(), counters);
+      }
     }
 
     DispatchSummary summary = counters.summary(events.size());
@@ -118,70 +203,205 @@ public class PushDispatcher {
     return summary;
   }
 
-  /** 处理单个接收成员：查在线设备、为离线设备写副本，并把在线目标按节点收集起来。 */
-  private void dispatchMember(
-      MessageCreatedEvent event,
-      long targetMemberId,
-      PushMessage message,
-      Map<String, List<PushTarget>> byNode,
-      Counters counters) {
-    List<PresenceRoute> routes;
-    try {
-      routes = routeLocator.findRoutes(event.tenantId(), targetMemberId);
-    } catch (RuntimeException e) {
-      // Presence 读失败只影响本轮实时推送，设备同步水位会兜底。
-      counters.routeFailures++;
-      log.warn(
-          "Presence lookup failed: tenantId={}, targetMemberId={}, error={}",
-          event.tenantId(),
-          targetMemberId,
-          e.toString());
-      return;
-    }
+  /** 按 batch-size 切块预取单个事件的路由与设备注册表，再逐成员构造推送目标。 */
+  private void dispatchEvent(
+      PendingEvent item, Map<String, List<PushTarget>> byNode, Counters counters) {
+    MessageCreatedEvent event = item.event();
+    List<Long> memberIds = item.memberIds();
+    long shardStart = System.nanoTime();
+    long routeNanos = 0L;
+    long deviceNanos = 0L;
+    long offlineNanos = 0L;
+    int onlineDevices = 0;
+    int registryDevices = 0;
+    int pushTargetsCount = 0;
+    int offlineSavedBefore = counters.offlineSaved;
+    int offlineFailedBefore = counters.offlineFailures;
+    int chunkSize = presence.batchSize();
+    for (int from = 0; from < memberIds.size(); from += chunkSize) {
+      List<Long> chunk = memberIds.subList(from, Math.min(from + chunkSize, memberIds.size()));
+      metrics.chunk("route", presence.batchEnabled() ? "batch" : "single", chunk.size());
+      long routeStart = System.nanoTime();
+      BatchResult<PresenceRoute> routes = lookupRoutes(event.tenantId(), chunk);
+      routeNanos += System.nanoTime() - routeStart;
+      if (!routes.failedMemberIds().isEmpty()) {
+        log.warn(
+            "Presence lookup failed for members: tenantId={}, failedMembers={}, copyId={}",
+            event.tenantId(),
+            routes.failedMemberIds().size(),
+            event.copyId());
+      }
 
+      List<Long> offlineCandidates = new ArrayList<>();
+      for (Long memberId : chunk) {
+        if (routes.failedMemberIds().contains(memberId)) {
+          continue;
+        }
+        if (!routes.partialMemberIds().contains(memberId)) {
+          offlineCandidates.add(memberId);
+        }
+      }
+      BatchResult<String> devices = new BatchResult<>(Map.of(), Set.of(), Set.of());
+      if (offlineWriter.enabled() && !offlineCandidates.isEmpty()) {
+        metrics.chunk(
+            "device", presence.batchEnabled() ? "batch" : "single", offlineCandidates.size());
+        long deviceStart = System.nanoTime();
+        devices = lookupDevices(event.tenantId(), offlineCandidates);
+        deviceNanos += System.nanoTime() - deviceStart;
+        registryDevices += registryDeviceCount(devices, offlineCandidates);
+      }
+
+      for (Long memberId : chunk) {
+        if (routes.failedMemberIds().contains(memberId)) {
+          counters.routeFailures++;
+          continue;
+        }
+        List<PresenceRoute> memberRoutes = routes.values().getOrDefault(memberId, List.of());
+        boolean partial = routes.partialMemberIds().contains(memberId);
+        if (memberRoutes.isEmpty() && !partial) {
+          counters.noRoutes++;
+          metrics.noRoutes();
+        }
+        if (offlineWriter.enabled() && !partial) {
+          long offlineStart = System.nanoTime();
+          saveOfflineForAbsentDevices(
+              event, memberId, onlineDevices(memberRoutes), devices, counters);
+          offlineNanos += System.nanoTime() - offlineStart;
+        }
+        for (PresenceRoute route : memberRoutes) {
+          byNode
+              .computeIfAbsent(route.nodeId(), ignored -> new ArrayList<>())
+              .add(target(event, route, item.message()));
+          onlineDevices++;
+          pushTargetsCount++;
+        }
+      }
+    }
+    long shardNanos = System.nanoTime() - shardStart;
+    int offlineWrites =
+        (counters.offlineSaved - offlineSavedBefore)
+            + (counters.offlineFailures - offlineFailedBefore);
+    perfMetrics.shard(
+        "message", shardNanos, onlineDevices, registryDevices, offlineWrites, pushTargetsCount);
+    if (perfMetrics.trace().sampled(event.copyId())) {
+      log.info(
+          "PERF_TRACE svc=dispatch phase=shard op=message messageId={} seq={} copyId={} members={} onlineDevices={} registryDevices={} offlineWrites={} routeMs={} deviceMs={} offlineMs={} shardMs={}",
+          event.messageId(),
+          event.seq(),
+          event.copyId(),
+          memberIds.size(),
+          onlineDevices,
+          registryDevices,
+          offlineWrites,
+          routeNanos / 1_000_000L,
+          deviceNanos / 1_000_000L,
+          offlineNanos / 1_000_000L,
+          shardNanos / 1_000_000L);
+    }
+  }
+
+  /** 统计指定成员从注册表返回的设备总数。 */
+  private static int registryDeviceCount(BatchResult<String> devices, List<Long> members) {
+    int count = 0;
+    for (Long memberId : members) {
+      if (!devices.failedMemberIds().contains(memberId)) {
+        count += devices.values().getOrDefault(memberId, List.of()).size();
+      }
+    }
+    return count;
+  }
+
+  /** 按开关选择批量或逐成员查询路由；异常不影响其他块或事件。 */
+  private BatchResult<PresenceRoute> lookupRoutes(long tenantId, List<Long> chunk) {
+    if (presence.batchEnabled()) {
+      try {
+        return routeLocator.findRoutesBatch(tenantId, chunk);
+      } catch (RuntimeException e) {
+        log.warn(
+            "Presence batch lookup failed: tenantId={}, members={}, error={}",
+            tenantId,
+            chunk.size(),
+            e.toString());
+        return new BatchResult<>(Map.of(), new LinkedHashSet<>(chunk), Set.of());
+      }
+    }
+    Map<Long, List<PresenceRoute>> values = new LinkedHashMap<>();
+    Set<Long> failed = new LinkedHashSet<>();
+    for (Long memberId : chunk) {
+      try {
+        values.put(memberId, routeLocator.findRoutes(tenantId, memberId));
+      } catch (RuntimeException e) {
+        failed.add(memberId);
+        log.warn(
+            "Presence lookup failed: tenantId={}, targetMemberId={}, error={}",
+            tenantId,
+            memberId,
+            e.toString());
+      }
+    }
+    return new BatchResult<>(values, failed, Set.of());
+  }
+
+  /** 按开关选择批量或逐成员查询设备注册表；异常不影响在线推送。 */
+  private BatchResult<String> lookupDevices(long tenantId, List<Long> chunk) {
+    if (presence.batchEnabled()) {
+      try {
+        return deviceRegistry.findDevicesBatch(tenantId, chunk);
+      } catch (RuntimeException e) {
+        log.warn(
+            "Device registry batch lookup failed: tenantId={}, members={}, error={}",
+            tenantId,
+            chunk.size(),
+            e.toString());
+        return new BatchResult<>(Map.of(), new LinkedHashSet<>(chunk), Set.of());
+      }
+    }
+    Map<Long, List<String>> values = new LinkedHashMap<>();
+    Set<Long> failed = new LinkedHashSet<>();
+    for (Long memberId : chunk) {
+      try {
+        values.put(memberId, deviceRegistry.findDevices(tenantId, memberId));
+      } catch (RuntimeException e) {
+        failed.add(memberId);
+        log.warn(
+            "Device registry lookup failed: tenantId={}, targetMemberId={}, error={}",
+            tenantId,
+            memberId,
+            e.toString());
+      }
+    }
+    return new BatchResult<>(values, failed, Set.of());
+  }
+
+  /** 提取在线设备 ID 集合。 */
+  private static Set<String> onlineDevices(List<PresenceRoute> routes) {
     Set<String> onlineDevices = new HashSet<>();
     for (PresenceRoute route : routes) {
       onlineDevices.add(route.deviceId());
     }
-    saveOfflineForAbsentDevices(event, targetMemberId, onlineDevices, counters);
-
-    if (routes.isEmpty()) {
-      counters.noRoutes++;
-      return;
-    }
-    for (PresenceRoute route : routes) {
-      byNode
-          .computeIfAbsent(route.nodeId(), ignored -> new ArrayList<>())
-          .add(target(event, route, message));
-    }
+    return onlineDevices;
   }
 
   /** 注册表里的设备不在 Presence 路由中，说明当前不在线，直接写离线副本。 注册表只包含最近 30 天认证过的设备；从未连接过的设备由后续同步从权威正文补齐。 */
   private void saveOfflineForAbsentDevices(
       MessageCreatedEvent event,
-      long targetMemberId,
+      long memberId,
       Set<String> onlineDevices,
+      BatchResult<String> devices,
       Counters counters) {
-    if (!offlineWriter.enabled()) {
-      return;
-    }
-    List<String> devices;
-    try {
-      devices = deviceRegistry.findDevices(event.tenantId(), targetMemberId);
-    } catch (RuntimeException e) {
+    if (devices.failedMemberIds().contains(memberId)) {
       counters.registryFailures++;
       log.warn(
-          "Device registry lookup failed: tenantId={}, targetMemberId={}, error={}",
+          "Device registry lookup failed: tenantId={}, targetMemberId={}",
           event.tenantId(),
-          targetMemberId,
-          e.toString());
+          memberId);
       return;
     }
-    for (String deviceId : devices) {
+    for (String deviceId : devices.values().getOrDefault(memberId, List.of())) {
       if (deviceId == null || deviceId.isBlank() || onlineDevices.contains(deviceId)) {
         continue;
       }
-      append(event.tenantId(), targetMemberId, deviceId, offlineMessage(event), counters);
+      append(event.tenantId(), memberId, deviceId, offlineMessage(event), counters);
     }
   }
 
@@ -190,12 +410,14 @@ public class PushDispatcher {
     counters.targets += targets.size();
     if (nodeId == null || nodeId.isBlank()) {
       counters.failed += targets.size();
+      perfMetrics.pushTarget("message", "failed", targets.size());
       targets.forEach(target -> saveOffline(target, counters));
       log.warn("Presence route without node id dropped: targetCount={}", targets.size());
       return;
     }
     if (!pushClient.isConfigured(nodeId)) {
       counters.failed += targets.size();
+      perfMetrics.pushTarget("message", "failed", targets.size());
       targets.forEach(target -> saveOffline(target, counters));
       log.warn(
           "Connect node is not configured, PushBatch skipped: nodeId={}, targetCount={}",
@@ -207,10 +429,12 @@ public class PushDispatcher {
       List<PushTarget> chunk =
           targets.subList(from, Math.min(from + maxTargetsPerBatch, targets.size()));
       PushBatchResponse response;
+      long start = System.nanoTime();
       try {
         response = pushClient.pushBatch(nodeId, chunk);
       } catch (RuntimeException e) {
         counters.failed += chunk.size();
+        perfMetrics.pushTarget("message", "failed", chunk.size());
         chunk.forEach(target -> saveOffline(target, counters));
         log.warn(
             "PushBatch failed: nodeId={}, targetCount={}, error={}",
@@ -218,6 +442,8 @@ public class PushDispatcher {
             chunk.size(),
             e.toString());
         continue;
+      } finally {
+        metrics.pushBatch(System.nanoTime() - start);
       }
       countResults(response, chunk, counters);
     }
@@ -232,17 +458,23 @@ public class PushDispatcher {
       PushStatus status =
           i < results.size() ? results.get(i).getStatus() : PushStatus.PUSH_STATUS_UNSPECIFIED;
       switch (status) {
-        case DELIVERED -> counters.delivered++;
+        case DELIVERED -> {
+          counters.delivered++;
+          perfMetrics.pushTarget("message", "delivered", 1);
+        }
         case NOT_CONNECTED -> {
           counters.notConnected++;
+          perfMetrics.pushTarget("message", "not_connected", 1);
           saveOffline(target, counters);
         }
         case MISROUTED -> {
           counters.misrouted++;
+          perfMetrics.pushTarget("message", "misrouted", 1);
           saveOffline(target, counters);
         }
         default -> {
           counters.failed++;
+          perfMetrics.pushTarget("message", "failed", 1);
           saveOffline(target, counters);
         }
       }
@@ -265,10 +497,15 @@ public class PushDispatcher {
     if (!offlineWriter.enabled()) {
       return;
     }
-    if (offlineWriter.write(tenantId, memberId, deviceId, message)) {
+    long writeStart = System.nanoTime();
+    boolean saved = offlineWriter.write(tenantId, memberId, deviceId, message);
+    perfMetrics.offlineWrite(System.nanoTime() - writeStart);
+    if (saved) {
       counters.offlineSaved++;
+      metrics.offline("saved");
     } else {
       counters.offlineFailures++;
+      metrics.offline("failed");
     }
   }
 
@@ -371,10 +608,28 @@ public class PushDispatcher {
     };
   }
 
+  /** 过滤空值与重复成员，保留首次出现顺序。 */
+  private static List<Long> distinctMemberIds(List<Long> memberIds) {
+    if (memberIds == null || memberIds.isEmpty()) {
+      return List.of();
+    }
+    Set<Long> seen = new LinkedHashSet<>();
+    for (Long memberId : memberIds) {
+      if (memberId != null) {
+        seen.add(memberId);
+      }
+    }
+    return List.copyOf(seen);
+  }
+
   /** 空值转为空串。 */
   private static String nullToEmpty(String value) {
     return value == null ? "" : value;
   }
+
+  /** 事件预处理后的待投递项。 */
+  private record PendingEvent(
+      MessageCreatedEvent event, PushMessage message, List<Long> memberIds) {}
 
   public record DispatchSummary(
       /** 事件数。 */

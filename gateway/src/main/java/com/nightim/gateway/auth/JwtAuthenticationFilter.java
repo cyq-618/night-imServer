@@ -13,6 +13,8 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -21,6 +23,8 @@ import org.springframework.web.filter.OncePerRequestFilter;
 /** Bearer access token 鉴权。受保护路径缺失/无效 token 直接返回统一错误体； 通过后把身份写入 ThreadLocal，finally 必须清理。 */
 @Component
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
+
+  private static final Logger log = LoggerFactory.getLogger(JwtAuthenticationFilter.class);
 
   private static final String BEARER_PREFIX = "Bearer ";
   private static final List<String> PUBLIC_PREFIXES = List.of("/api/v1/auth/", "/actuator/");
@@ -46,6 +50,11 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     }
     String authorization = request.getHeader(HttpHeaders.AUTHORIZATION);
     if (authorization == null || !authorization.startsWith(BEARER_PREFIX)) {
+      log.warn(
+          "Auth rejected: no token, path={}, ip={}, ua={}",
+          request.getRequestURI(),
+          request.getRemoteAddr(),
+          request.getHeader("User-Agent"));
       writeError(request, response, CommonErrorCode.UNAUTHENTICATED);
       return;
     }
@@ -55,6 +64,12 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
       AuthContextHolder.set(context);
       filterChain.doFilter(request, response);
     } catch (BusinessException e) {
+      log.warn(
+          "Auth rejected: code={}, path={}, ip={}, ua={}",
+          e.errorCode().code(),
+          request.getRequestURI(),
+          request.getRemoteAddr(),
+          request.getHeader("User-Agent"));
       writeError(request, response, e.errorCode());
     } finally {
       AuthContextHolder.clear();

@@ -1,5 +1,6 @@
 package com.nightim.dispatch.config;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nightim.common.executor.ExecutorDefinition;
 import com.nightim.common.executor.ExecutorRegistry;
@@ -13,9 +14,13 @@ import com.nightim.dispatch.device.RedisDeviceRegistryReader;
 import com.nightim.dispatch.metrics.DispatchMetrics;
 import com.nightim.dispatch.metrics.DispatchMetricsExporter;
 import com.nightim.dispatch.metrics.DispatchMetricsLogger;
+import com.nightim.dispatch.metrics.DispatchPerfMetrics;
+import com.nightim.dispatch.metrics.PresenceReadMetrics;
 import com.nightim.dispatch.metrics.PushBatchMetrics;
+import com.nightim.dispatch.mq.DeadLetterQueue;
 import com.nightim.dispatch.mq.MessageCreatedConsumer;
 import com.nightim.dispatch.mq.MessageRecalledConsumer;
+import com.nightim.dispatch.mq.RocketMqDeadLetterQueue;
 import com.nightim.dispatch.offline.DefaultOfflineMessageWriter;
 import com.nightim.dispatch.offline.OfflineMessageStore;
 import com.nightim.dispatch.offline.OfflineMessageWriter;
@@ -48,18 +53,39 @@ public class DispatchConfiguration {
 
   private static final Logger log = LoggerFactory.getLogger(DispatchConfiguration.class);
 
-  /** 创建 Redis Presence 路由查询器。 */
+  /** 创建 Presence 读取路径指标记录器（V1 / V2 单查 / V2 批查 / 影子流量的操作维度）。 */
   @Bean
-  public PresenceRouteLocator presenceRouteLocator(
-      StringRedisTemplate redisTemplate, DispatchProperties properties) {
-    return new RedisPresenceRouteLocator(redisTemplate, properties.presence());
+  public PresenceReadMetrics presenceReadMetrics(
+      PrometheusMeterRegistry registry,
+      @Value("${nightim.observability.metrics-enabled:true}") boolean metricsEnabled) {
+    return new PresenceReadMetrics(registry, metricsEnabled);
   }
 
-  /** 创建 Redis 设备注册表读取器。 */
+  /** 创建 Dispatch 消费回调、分片、离线写与 gRPC 推送专项指标。 */
+  @Bean
+  public DispatchPerfMetrics dispatchPerfMetrics(
+      PrometheusMeterRegistry registry,
+      @Value("${nightim.observability.metrics-enabled:true}") boolean metricsEnabled,
+      @Value("${nightim.observability.trace-sample-permille:0}") int traceSamplePermille) {
+    return new DispatchPerfMetrics(registry, metricsEnabled, traceSamplePermille);
+  }
+
+  /** 创建 Redis Presence 路由查询器（按读取模式选择 V2 成员 Hash 或隔离的 V1 扫描）。 */
+  @Bean
+  public PresenceRouteLocator presenceRouteLocator(
+      StringRedisTemplate redisTemplate,
+      DispatchProperties properties,
+      PresenceReadMetrics presenceReadMetrics) {
+    return new RedisPresenceRouteLocator(redisTemplate, properties.presence(), presenceReadMetrics);
+  }
+
+  /** 创建 Redis 设备注册表读取器（支持 Pipeline 批量 ZREVRANGE）。 */
   @Bean
   public DeviceRegistryReader deviceRegistryReader(
-      StringRedisTemplate redisTemplate, DispatchProperties properties) {
-    return new RedisDeviceRegistryReader(redisTemplate, properties.offline());
+      StringRedisTemplate redisTemplate,
+      DispatchProperties properties,
+      PresenceReadMetrics presenceReadMetrics) {
+    return new RedisDeviceRegistryReader(redisTemplate, properties.offline(), presenceReadMetrics);
   }
 
   /** 创建 Redis 离线消息存储。 */
@@ -145,16 +171,35 @@ public class DispatchConfiguration {
       PushClient pushClient,
       DeviceRegistryReader deviceRegistryReader,
       OfflineMessageWriter offlineMessageWriter,
-      DispatchProperties properties) {
+      DispatchProperties properties,
+      PresenceReadMetrics presenceReadMetrics,
+      DispatchPerfMetrics dispatchPerfMetrics) {
     return new PushDispatcher(
-        routeLocator, pushClient, deviceRegistryReader, offlineMessageWriter, properties.push());
+        routeLocator,
+        pushClient,
+        deviceRegistryReader,
+        offlineMessageWriter,
+        properties.push(),
+        properties.presence(),
+        presenceReadMetrics,
+        dispatchPerfMetrics);
   }
 
   /** 创建撤回推送调度器。 */
   @Bean
   public RecallPushDispatcher recallPushDispatcher(
-      PresenceRouteLocator routeLocator, PushClient pushClient, DispatchProperties properties) {
-    return new RecallPushDispatcher(routeLocator, pushClient, properties.push());
+      PresenceRouteLocator routeLocator,
+      PushClient pushClient,
+      DispatchProperties properties,
+      PresenceReadMetrics presenceReadMetrics,
+      DispatchPerfMetrics dispatchPerfMetrics) {
+    return new RecallPushDispatcher(
+        routeLocator,
+        pushClient,
+        properties.push(),
+        properties.presence(),
+        presenceReadMetrics,
+        dispatchPerfMetrics);
   }
 
   /** 创建客户端 ACK 处理服务。 */
@@ -182,20 +227,47 @@ public class DispatchConfiguration {
   /** 创建 JSON 序列化器。 */
   @Bean
   public ObjectMapper objectMapper() {
-    return new ObjectMapper();
+    // 事件契约允许加字段做滚动升级，旧消费端忽略未知字段而不是整批进死信。
+    return new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+  }
+
+  /** 创建死信队列发布器。 */
+  @Bean
+  public DeadLetterQueue deadLetterQueue(DispatchProperties properties, ObjectMapper objectMapper) {
+    return new RocketMqDeadLetterQueue(properties.mq(), objectMapper);
   }
 
   /** 创建消息创建事件消费者。 */
   @Bean
   public MessageCreatedConsumer messageCreatedConsumer(
-      ObjectMapper objectMapper, PushDispatcher pushDispatcher, PushBatchMetrics pushBatchMetrics) {
-    return new MessageCreatedConsumer(objectMapper, pushDispatcher, pushBatchMetrics);
+      ObjectMapper objectMapper,
+      PushDispatcher pushDispatcher,
+      PushBatchMetrics pushBatchMetrics,
+      DeadLetterQueue deadLetterQueue,
+      DispatchProperties properties,
+      DispatchPerfMetrics dispatchPerfMetrics) {
+    return new MessageCreatedConsumer(
+        objectMapper,
+        pushDispatcher,
+        pushBatchMetrics,
+        deadLetterQueue,
+        properties.mq().topic(),
+        dispatchPerfMetrics);
   }
 
   /** 创建消息撤回事件消费者。 */
   @Bean
   public MessageRecalledConsumer messageRecalledConsumer(
-      ObjectMapper objectMapper, RecallPushDispatcher recallPushDispatcher) {
-    return new MessageRecalledConsumer(objectMapper, recallPushDispatcher);
+      ObjectMapper objectMapper,
+      RecallPushDispatcher recallPushDispatcher,
+      DeadLetterQueue deadLetterQueue,
+      DispatchProperties properties,
+      DispatchPerfMetrics dispatchPerfMetrics) {
+    return new MessageRecalledConsumer(
+        objectMapper,
+        recallPushDispatcher,
+        deadLetterQueue,
+        properties.mq().recallTopic(),
+        dispatchPerfMetrics);
   }
 }

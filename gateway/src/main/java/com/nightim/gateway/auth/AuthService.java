@@ -25,6 +25,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
@@ -115,15 +116,16 @@ public class AuthService {
     if (!session.getExpiresAt().isAfter(now)) {
       throw new BusinessException(AuthErrorCode.REFRESH_TOKEN_INVALID);
     }
-    if (sessionMapper.revokeIfActive(session.getId(), now) == 0) {
-      sessionMapper.revokeFamily(session.getFamilyId(), now);
-      throw new BusinessException(AuthErrorCode.REFRESH_TOKEN_REUSED);
-    }
+    // 先做 Core 成员校验（网络调用）：失败时旧 token 尚未撤销，客户端可安全重试，不会因 Core 抖动被烧掉整个 family。
     MembershipDto membership =
         coreIdentityClient.listMemberships(session.getUserId()).stream()
             .filter(m -> m.memberId() == session.getTenantMemberId())
             .findFirst()
             .orElseThrow(() -> new BusinessException(AuthErrorCode.TENANT_NOT_ACCESSIBLE));
+    if (sessionMapper.revokeIfActive(session.getId(), now) == 0) {
+      sessionMapper.revokeFamily(session.getFamilyId(), now);
+      throw new BusinessException(AuthErrorCode.REFRESH_TOKEN_REUSED);
+    }
     String newRefreshToken =
         issueSession(session.getUserId(), membership, session.getDeviceId(), session.getFamilyId());
     return authenticated(session.getUserId(), newRefreshToken, membership, session.getDeviceId());
@@ -198,25 +200,25 @@ public class AuthService {
     return refreshToken;
   }
 
-  /** 注册或更新设备活跃时间。 */
+  /** 注册或更新设备活跃时间；并发注册撞唯一键时回退为更新，避免 check-then-insert 竞态导致的偶发 500。 */
   private void registerDevice(long userId, String deviceId, String platform) {
-    UserDevice device =
-        deviceMapper.selectOne(
-            Wrappers.<UserDevice>lambdaQuery()
-                .eq(UserDevice::getUserId, userId)
-                .eq(UserDevice::getDeviceId, deviceId));
     LocalDateTime now = LocalDateTime.now(clock);
-    if (device == null) {
-      device = new UserDevice();
-      device.setUserId(userId);
-      device.setDeviceId(deviceId);
-      device.setPlatform(platform);
-      device.setLastActiveAt(now);
+    UserDevice device = new UserDevice();
+    device.setUserId(userId);
+    device.setDeviceId(deviceId);
+    device.setPlatform(platform);
+    device.setLastActiveAt(now);
+    try {
       deviceMapper.insert(device);
-    } else {
-      device.setPlatform(platform);
-      device.setLastActiveAt(now);
-      deviceMapper.updateById(device);
+    } catch (DuplicateKeyException e) {
+      // uk_user_device(user_id, device_id) 冲突：并发登录已抢先注册，回退为更新平台与活跃时间。
+      deviceMapper.update(
+          null,
+          Wrappers.<UserDevice>lambdaUpdate()
+              .eq(UserDevice::getUserId, userId)
+              .eq(UserDevice::getDeviceId, deviceId)
+              .set(UserDevice::getPlatform, platform)
+              .set(UserDevice::getLastActiveAt, now));
     }
   }
 

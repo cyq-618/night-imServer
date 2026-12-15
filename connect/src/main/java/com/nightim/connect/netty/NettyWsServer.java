@@ -8,6 +8,7 @@ import com.nightim.connect.auth.JwtVerifier;
 import com.nightim.connect.config.ConnectProperties;
 import com.nightim.connect.message.MessageSender;
 import com.nightim.connect.metrics.ConnectMetrics;
+import com.nightim.connect.metrics.ConnectPerfMetrics;
 import com.nightim.connect.presence.PresenceStore;
 import com.nightim.connect.read.ReadReceiptPublisher;
 import io.netty.bootstrap.ServerBootstrap;
@@ -26,6 +27,7 @@ import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.websocketx.BinaryWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.WebSocketFrameAggregator;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.GlobalEventExecutor;
@@ -44,13 +46,14 @@ public class NettyWsServer {
   private final ChannelGroup channels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
   private final WsFrameHandler handler;
   private final ConnectMetrics metrics;
+  private final ConnectPerfMetrics perfMetrics;
   private final AtomicInteger activeConnections = new AtomicInteger();
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
   private Channel serverChannel;
   private volatile int boundPort;
 
-  /** 创建 WebSocket 服务并构造共享帧处理器。 */
+  /** 创建 WebSocket 服务并构造共享帧处理器（默认不带 D02 耗时指标）。 */
   public NettyWsServer(
       ConnectProperties properties,
       JwtVerifier jwtVerifier,
@@ -61,8 +64,34 @@ public class NettyWsServer {
       AckReporter ackReporter,
       ReadReceiptPublisher readReceiptPublisher,
       ConnectMetrics connectMetrics) {
+    this(
+        properties,
+        jwtVerifier,
+        messageSender,
+        connectionGuard,
+        presenceStore,
+        connectionRegistry,
+        ackReporter,
+        readReceiptPublisher,
+        connectMetrics,
+        ConnectPerfMetrics.noop());
+  }
+
+  /** 创建带发送转发与 WebSocket 写耗时指标的 WebSocket 服务。 */
+  public NettyWsServer(
+      ConnectProperties properties,
+      JwtVerifier jwtVerifier,
+      MessageSender messageSender,
+      ConnectionGuard connectionGuard,
+      PresenceStore presenceStore,
+      ConnectionRegistry connectionRegistry,
+      AckReporter ackReporter,
+      ReadReceiptPublisher readReceiptPublisher,
+      ConnectMetrics connectMetrics,
+      ConnectPerfMetrics connectPerfMetrics) {
     this.properties = properties;
     this.metrics = connectMetrics;
+    this.perfMetrics = connectPerfMetrics == null ? ConnectPerfMetrics.noop() : connectPerfMetrics;
     this.handler =
         new WsFrameHandler(
             properties,
@@ -74,7 +103,8 @@ public class NettyWsServer {
             ackReporter,
             readReceiptPublisher,
             channels,
-            connectMetrics);
+            connectMetrics,
+            this.perfMetrics);
   }
 
   /** 启动服务并装配 pipeline；端口配置为 0 时由系统分配。 */
@@ -118,9 +148,14 @@ public class NettyWsServer {
                             properties.ws().subprotocol(),
                             true,
                             properties.limits().maxFrameBytes()));
+                    // 聚合分片帧：客户端对较大载荷会分片（FIN=0 + Continuation），未聚合会被误判为坏帧或静默丢弃。
+                    pipeline.addLast(
+                        new WebSocketFrameAggregator(properties.limits().maxFrameBytes()));
                     pipeline.addLast(
                         new IdleStateHandler(
-                            0, 0, properties.limits().heartbeatTimeoutMs(), TimeUnit.MILLISECONDS));
+                            properties.limits().heartbeatTimeoutMs(), 0, 0, TimeUnit.MILLISECONDS));
+                    // 出站写追踪：仅对带写类别标记的业务帧记录队列等待与写出耗时。
+                    pipeline.addLast(new WsWriteTraceHandler(perfMetrics));
                     pipeline.addLast(handler);
                   }
                 });

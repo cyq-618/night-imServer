@@ -47,7 +47,8 @@ class MessageSendServiceTest {
           expansionService,
           attachmentService,
           searchIndexService,
-          Runnable::run);
+          Runnable::run,
+          com.nightim.message.metrics.MessagePerfMetrics.noop());
 
   @Test
   void persistsNewMessageAndReturnsOkAck() {
@@ -63,7 +64,7 @@ class MessageSendServiceTest {
     assertThat(result.conversationId()).isEqualTo("200");
     assertThat(result.seq()).isEqualTo(7L);
     verify(persistenceService).persist(eq(command), isNull());
-    verify(expansionService).publishCopies(any(ImMessage.class), eq("SINGLE"), eq(command));
+    verify(expansionService).publishCopies(any(ImMessage.class), eq("SINGLE"), any(), eq(command));
     verifyNoInteractions(attachmentService);
   }
 
@@ -77,14 +78,14 @@ class MessageSendServiceTest {
     ImMessage image = persisted(102L, 8L);
     image.setMsgType("IMAGE");
     when(persistenceService.persist(command, descriptor))
-        .thenReturn(new PersistedMessage(image, "SINGLE"));
+        .thenReturn(new PersistedMessage(image, "SINGLE", null));
 
     SendMessageResult result = service.send(command);
 
     assertThat(result.status()).isEqualTo(SendAckStatus.OK);
     assertThat(result.messageId()).isEqualTo("102");
     verify(persistenceService).persist(command, descriptor);
-    verify(expansionService).publishCopies(any(ImMessage.class), eq("SINGLE"), eq(command));
+    verify(expansionService).publishCopies(any(ImMessage.class), eq("SINGLE"), any(), eq(command));
   }
 
   @Test
@@ -340,7 +341,7 @@ class MessageSendServiceTest {
     when(persistenceService.persist(eq(command), isNull())).thenReturn(persistedResult(101L, 7L));
     org.mockito.Mockito.doThrow(new IllegalStateException("mq unavailable"))
         .when(expansionService)
-        .publishCopies(any(ImMessage.class), eq("SINGLE"), eq(command));
+        .publishCopies(any(ImMessage.class), eq("SINGLE"), any(), eq(command));
 
     SendMessageResult result = service.send(command);
 
@@ -362,7 +363,8 @@ class MessageSendServiceTest {
             searchIndexService,
             task -> {
               throw new RejectedExecutionException("queue full");
-            });
+            },
+            com.nightim.message.metrics.MessagePerfMetrics.noop());
 
     SendMessageResult result = rejectingService.send(command);
 
@@ -381,7 +383,7 @@ class MessageSendServiceTest {
   }
 
   private static PersistedMessage persistedResult(long id, long seq) {
-    return new PersistedMessage(persisted(id, seq), "SINGLE");
+    return new PersistedMessage(persisted(id, seq), "SINGLE", null);
   }
 
   private static ImMessage persisted(long id, long seq) {

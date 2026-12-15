@@ -26,4 +26,10 @@ public record MessageRecalledEvent(
     /** 撤回时间戳。 */
     long recalledAt,
     /** 接收成员列表。 */
-    List<Long> targetMemberIds) {}
+    List<Long> targetMemberIds) {
+
+  /** 规范化接收成员列表：缺失时按空表处理，避免下游 for-each 空指针。 */
+  public MessageRecalledEvent {
+    targetMemberIds = targetMemberIds == null ? List.of() : List.copyOf(targetMemberIds);
+  }
+}

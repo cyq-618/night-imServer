@@ -35,6 +35,11 @@
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
         </dependency>
+        <!-- Presence V2 成员级 Hash 值的 JSON 编解码直接使用 Jackson；版本由父工程管理。 -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
         <!-- 只引 nacos-client 做服务注册/发现，不引 Spring Cloud；客户端创建是懒加载且失败只告警，
              保证 Nacos 不可用时业务仍走配置文件地址。 -->
         <dependency>

@@ -40,6 +40,11 @@ public class MemberAdminService {
   /** 校验操作者角色与目标状态后同步 Core；非 ACTIVE 状态立即撤销该租户刷新会话。 */
   public MemberStatusView changeStatus(AuthContext operator, long memberId, String targetStatus) {
     if (operator.roles().stream().noneMatch(ADMIN_ROLES::contains)) {
+      log.warn(
+          "Member change rejected: non-admin, tenantId={}, operatorMemberId={}, targetMemberId={}",
+          operator.tenantId(),
+          operator.memberId(),
+          memberId);
       throw new BusinessException(CommonErrorCode.FORBIDDEN);
     }
     String target = normalizeStatus(targetStatus);

@@ -8,7 +8,7 @@
 
 ## 0. 一句话概括
 
-这是一个**面向企业客户的多租户 SaaS 即时通讯（ToB IM）服务端**，Java 17 + Spring Boot 3.3.x + Maven 多模块。它把「消息从 A 发到 B 的所有设备」这一件事，拆成五个各司其职的部署单元，用 MySQL 当唯一权威、RocketMQ 当实时通知、Redis 当路由和缓存、Netty 当长连接。
+这是一个**面向企业客户的多租户 SaaS 即时通讯（ToB IM）服务端**，Java 17 + Spring Boot 3.3.x + Maven 多模块。它把「消息从 A 发到 B 的所有设备」这一件事，拆成四个各司其职的部署单元，用 MySQL 当唯一权威、RocketMQ 当实时通知、Redis 当路由和缓存、Netty 当长连接。
 
 规模基线（规划值，非已压测事实）：800+ 租户、13 万注册用户、峰值 DAU 2.5 万、日 100 万条消息、约 2.6 万条 WebSocket 长连接、上行 200 QPS（压测目标 300）。
 
@@ -49,15 +49,14 @@ Message 服务在发送时就把「这条群消息要投给哪几个成员」算
 
 ---
 
-## 2. 五个服务：各是什么、边界在哪
+## 2. 四个服务：各是什么、边界在哪
 
-代码仓库是 Maven 多模块，根 `pom.xml` 声明了 6 个模块，其中 5 个是部署单元，1 个是共享库：
+代码仓库是 Maven 多模块，根 `pom.xml` 声明了 5 个模块，其中 4 个是部署单元，1 个是共享库：
 
 ```
 common    共享代码：proto 定义、事件模型、Presence/Cache Key、异常、指标、Nacos 封装
 gateway   HTTP 入口 + 登录认证 + 限流（含 Auth，第一阶段合并部署）
-core      租户/账号/组织/群组/会话 领域业务
-message   消息接入、幂等、seq、权威落库、群成员展开（全系统最易出错的模块）
+message   租户/账号/组织/群组/会话 领域业务（原 core 已并入）+ 消息接入、幂等、seq、权威落库、群成员展开（全系统最易出错的模块）
 dispatch  消费 MQ 事件、在线路由、批量推送、离线消息
 connect   Netty/WebSocket 长连接
 ```
@@ -68,18 +67,14 @@ connect   Netty/WebSocket 长连接
 
 - 职责：登录、账号密码校验、JWT 签发/验签、access token 30 分钟 + refresh 7 天轮换、HTTP API 路由、按 IP 限流。
 - 一个容易被误解的点：**Gateway 不是反向代理**。TLS 卸载和分流由 Nginx/云 LB 完成，WebSocket 从 LB 直连 Connect，根本不经过 Gateway。Gateway 只承接 HTTP 业务 API。
-- 它不碰消息持久化、不碰群成员事务、不碰 seq 分配、不碰长连接生命周期。它从 token 解析出 `user_id / tenant_id / tenant_member_id / device_id / role` 这份「可信身份上下文」，再用 `X-Actor-Member-Id` / `X-Device-Id` 请求头传给下游 Core/Message。
+- 它不碰消息持久化、不碰群成员事务、不碰 seq 分配、不碰长连接生命周期。它从 token 解析出 `user_id / tenant_id / tenant_member_id / device_id / role` 这份「可信身份上下文」，再用 `X-Actor-Member-Id` / `X-Device-Id` 请求头传给下游 Message。
 - 一条铁律：**`tenant_id` 绝不信任前端传入，只从认证上下文取**。所有租户隔离都建立在这条上。
 
-### 2.2 Core — 领域业务，但不发消息
+### 2.2 Message — 领域业务 + 消息权威写入（全系统最易出错的模块）
 
-Core 承载租户、用户、租户成员、部门、组织、群组、会话这些「业务实体」的 CRUD 和权限。
+Message 承载两块职责：原 Core 领域（租户、用户、租户成员、部门、组织、群组、会话这些「业务实体」的 CRUD 和权限）与消息权威写入路径。原独立 Core 服务已合并进 Message，代码边界保留 `com.nightim.core.*` 包名，单端口 8084。
 
-它的一个关键设计决策：**「登录账号」和「员工身份」分开建模**——全局 `User`（登录主体）关联一个或多个 `TenantMember`（在某个租户里的身份）。这是 ToB 多租户的常见坑，混成一张表后面会很难改。
-
-Core **不做消息权威写入、不做 seq 分配、不做群副本展开**——那些全归 Message。Core 和 Message 第一阶段共用同一个 MySQL 库，`im_conversation.last_seq` 实际是 Message 更新的，改表结构要跨模块协调（见各模块 AGENTS.md 的「已知边界」）。
-
-### 2.3 Message — 全系统最易出错的模块
+原 Core 领域的一个关键设计决策：**「登录账号」和「员工身份」分开建模**——全局 `User`（登录主体）关联一个或多个 `TenantMember`（在某个租户里的身份）。这是 ToB 多租户的常见坑，混成一张表后面会很难改。
 
 这是消息的**唯一权威写入路径**。它的职责一句话：把一个「发送」请求变成一条权威落库的消息，并触发投递。细分如下：
 
@@ -90,13 +85,13 @@ Core **不做消息权威写入、不做 seq 分配、不做群副本展开**—
 
 Message 里有一个 `MessageSendService`，是发送编排的入口，代码结构很清晰：校验 → 幂等前置查询 → 完整事务 → 冲突/死锁/COMMIT 不确定三类异常分别处理。建议把它作为读懂消息链路的起点。
 
-### 2.4 Dispatch — 纯投递，不含业务
+### 2.3 Dispatch — 纯投递，不含业务
 
 Dispatch 消费 RocketMQ 事件，做四件事：读事件里带的目标成员 → 查这些成员的在线设备（Redis Presence）→ 按 Connect 节点聚合 → 批量 gRPC 推送。离线或不可达的设备，写「设备维度离线消息」。
 
 它的铁律是「绝对不做」：不查 `im_group_member`、不解析群角色、不重新计算接收人、不做权威持久化、不修改 `im_message`。它的幂等靠进程内 `copy_id` 去重（10 万条 LRU），因为 RocketMQ 是「至少一次」投递。
 
-### 2.5 Connect — 长连接，跑的是 EventLoop
+### 2.4 Connect — 长连接，跑的是 EventLoop
 
 Connect 是 Netty/WebSocket 长连接层。它和普通 HTTP 服务资源模型完全不同——长期持有大量 Channel、关注 EventLoop 和 Direct Memory，而不是请求线程池和 SQL。
 
@@ -170,7 +165,7 @@ A 的客户端
 
 1. **来源**：`tenant_id` 只能来自认证上下文，绝不接受前端传入。
 2. **查询**：所有业务查询带 `tenant_id` 条件，唯一索引和组合索引保护租户边界。
-3. **缓存 Key**：`nightim:presence:{tenant}:{member}:{device}` 这类 Key 都带租户维度。
+3. **缓存 Key**：`nightim:presence:{tenant}:{member}:{device}`（V1 单设备）与 `nightim:presence:v2:{tenant}:{member}`（V2 成员级 Hash）这类 Key 都带租户维度。
 4. **文件与事件**：文件访问凭证、搜索索引、消息事件都带租户维度。
 
 禁止跨租户私聊、建群、邀请成员。跨租户访问必须被拒绝，且能查到审计日志。
@@ -189,6 +184,72 @@ A 的客户端
 原则：**Redis 和 RocketMQ 都不是权威，MySQL 才是**。Redis 缓存丢了不能导致消息永久丢失；离线副本是可丢缓存，能从 `im_message` 回源重建。
 
 Redis 逻辑上拆两个池：**Presence**（在线状态/路由，有 TTL 和心跳续期）和 **Cache**（群成员等热点缓存，可重建）。两者淘汰策略、容量、故障影响不同，分开管理。
+
+### 7.1 Presence V2 成员级 Hash（路由数据结构）
+
+在线路由有两种并存的数据结构，由切换开关控制读写，迁移期可回滚：
+
+| 角色 | Redis 数据 | 语义 |
+|---|---|---|
+| V1 旧路由 | `nightim:presence:<tenant>:<member>:<device>` | 单设备 Hash（`node_id` / `connection_id` / `expire_at`），整 Key TTL 120s。迁移期保留旧读写能力 |
+| V2 新路由 | `nightim:presence:v2:<tenant>:<member>` | 每个租户成员一个 Hash。Field 为完整 `deviceId`，Value 为 UTF-8 JSON：`{"node_id":"...","connection_id":"...","expire_at":<Unix 毫秒>}` |
+| 历史设备表 | `nightim:devices:<tenant>:<member>` | 原 ZSet（最近认证设备，默认最多 20 台、TTL 30 天），继续用于离线副本补建 |
+
+要点：
+
+- **设备逻辑过期 + 整 Key TTL 双保险**：单台设备是否在线只看 `expire_at > nowMs`（等于当前时间已失效）；整 Key 的 TTL（`ttl-ms`，默认 120000）负责清掉整个成员长期无活动的数据。不依赖 Redis 7.4 的 Hash 字段过期命令，兼容 6.2。
+- **Lua 原子持有者语义**：Connect 的注册、续期、删除各有一段 Lua（`connect/src/main/resources/redis/presence_*.lua`），在同一次执行内读取旧值、校验 `connection_id` + `node_id` + 有效期、再写入；旧连接无法续期或删除新连接的路由。注册时只在有界范围内清理本成员 Hash 中过期/损坏 Field（物理上限默认 64，超限拒绝新设备并告警，不遍历异常大 Hash）。事件时间在入队时记录，滞留超过 TTL 的注册/心跳被判为 `stale_task` 拒绝执行。
+- **V2 读取禁止 SCAN/KEYS/HSCAN**：Dispatch 按 `HGETALL` 读成员 Hash，批量查询用 `StringRedisTemplate.executePipelined` 对每个成员发一条 `HGETALL`（以及设备注册表 `ZREVRANGE`）；单成员上限 10 台先过滤过期/非法项，再按 `expire_at` 降序、`deviceId` 升序稳定截取，截断/损坏标记为 partial。失败成员、partial 成员不会伪造为离线。
+- **V1 旧扫描隔离**：旧的 SCAN 实现只在 `LegacyPresenceScanner`，仅在读取模式 V1/SHADOW/CANARY 未命中租户时使用，由 `RepositoryGuardTest` 校验 V2 读取类中不出现 `.scan(` / `ScanOptions` / `.keys(` / `.hscan(`。
+
+#### 配置开关（默认保持 V1，发布兼容代码不改变行为）
+
+| 模块 | 配置项 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|---|
+| connect | `nightim.connect.presence.write-mode` | `NIGHT_IM_PRESENCE_WRITE_MODE` | `V1` | `V1` / `DUAL_V1`（双写，V1 权威）/ `DUAL_V2`（双写，V2 权威）/ `V2` |
+| connect | `nightim.connect.presence.field-hard-limit` | `NIGHT_IM_PRESENCE_FIELD_HARD_LIMIT` | `64` | V2 成员 Hash 的 Field 物理保护上限 |
+| connect | `nightim.connect.presence.ttl-ms` | `NIGHT_IM_CONNECT_PRESENCE_TTL_MS` | `120000` | 设备逻辑过期时长与整 Key TTL |
+| dispatch | `nightim.dispatch.presence.read-mode` | `NIGHT_IM_PRESENCE_READ_MODE` | `V1` | `V1` / `V2` / `CANARY` / `SHADOW` |
+| dispatch | `nightim.dispatch.presence.batch-enabled` | `NIGHT_IM_PRESENCE_BATCH_ENABLED` | `false` | V2 批量 HGETALL 与设备表批量 ZREVRANGE 开关 |
+| dispatch | `nightim.dispatch.presence.batch-size` | `NIGHT_IM_PRESENCE_BATCH_SIZE` | `200` | 单批成员数（与 PushBatch 100 目标上限独立） |
+| dispatch | `nightim.dispatch.presence.shadow-permille` | `NIGHT_IM_PRESENCE_SHADOW_PERMILLE` | `0` | SHADOW 对照采样千分比 |
+| dispatch | `nightim.dispatch.presence.v2-tenant-ids` | — | `[]` | CANARY 模式启用 V2 的租户列表；空列表仍读 V1 |
+| dispatch | `nightim.dispatch.presence.max-devices-per-member` | — | `10` | 投递上限（V1/V2 共用） |
+
+#### 迁移与回滚顺序
+
+1. 发布兼容代码：Connect `V1`、Dispatch `V1`，默认行为不变。
+2. 预热：所有 Connect 切 `DUAL_V1`，等待至少两个 TTL；存量连接靠 PING 在续期 Lua 内补写 V2 Field，无心跳的连接需重新 AUTH。
+3. 对照：Dispatch 切 `SHADOW`（从 `shadow-permille: 1` 开始），实际投递仍走 V1，按租户+成员稳定抽样读 V2 比较设备/节点/连接 ID。
+4. 灰度：Dispatch 切 `CANARY` 并配置固定测试租户，先单查再开 `batch-enabled`。
+5. 全读新路由：Dispatch 切 `V2`，保持 Connect `DUAL_V1` 预留回切。
+6. 交接写入：所有 Connect 切 `DUAL_V2`（续期可重建缺失 V1），验证后完成回滚演练。
+7. 退出兼容期：Connect `V2`、Dispatch `V2`，V1 自然过期后再独立清理旧扫描与迁移开关。
+
+回滚：仅批量异常时先关 `batch-enabled`，保留 V2 精确单查；阶段 1–4 可直接把 Dispatch 读模式切回 `V1`（V1 仍有效）；阶段 5/6 后 V1 可能过期，先把 Connect 切回 `DUAL_V2` 经心跳重建 V1 并核对覆盖率，再回切读取。禁止清空 Redis 或全量删除 Presence 来“修复”切换。
+
+**切换注意**：当前 topology 为 Redis 6.2 standalone，两个双写 Key 可放在同一段 Lua 的 `KEYS[1]/KEYS[2]`；若迁移到 Redis Cluster，V1 与 V2 Key 不保证同槽，**不能照搬跨 Key 双写脚本**，需改用按租户排空切换后重新 AUTH 的方案或另行评审。
+
+#### 故障影响
+
+- Presence 是路由缓存：Redis 不可用时 AUTH 仍放行，写任务只告警并计入 `results{result=error}`；Dispatch 读失败只影响本轮实时推送/撤回，离线与增量同步兜底。
+- 单成员 V2 路由超过 `max-devices-per-member` 时截断并告警，`partial` 成员不会写离线副本（避免把在线设备误报为离线）。
+- 路由写失败/双写不一致时通过 `mirror_failed` 与 SHADOW `diff` 指标暴露，不自动扩大重试。
+
+#### 指标
+
+Connect（Prometheus）：
+
+- `nightim.connect.presence.queue.wait`（Timer）：写任务从提交到开始执行的等待耗时。
+- `nightim.connect.presence.operation{op}`（Timer）：`register` / `renew` / `remove` 执行耗时。
+- `nightim.connect.presence.results{op,result}`（Counter）：`result` 取值 `applied`、`backfilled`、`stale_task`、`at_capacity`、`missing`、`corrupt`、`owner_mismatch`、`expired`、`not_newer`、`wrong_type`、`mirror_failed`、`invalid_argument`、`error`、`queue_rejected`；`op=find` 时 `result` 为 `found`、`missing`、`expired`、`corrupt`。
+
+Dispatch（Prometheus，标签仅有限枚举，不含设备/成员/消息 ID）：
+
+- `nightim.dispatch.presence.route.lookups{op,path}`、`route.members`、`route.returned`、`route.expired`、`route.corrupt`、`route.truncated`、`route.partial_members`、`route.failed_members`、`route.failed`（Counter）；`route.duration{op,path}`（Timer）。`path` 为 `v1_scan` / `v2_single` / `v2_batch` / `shadow`。
+- `nightim.dispatch.presence.device.lookups{op,path}`、`device.members`、`device.devices`、`device.failed_members`、`device.failed`（Counter）；`device.duration{op,path}`（Timer）。`path` 为 `single` / `batch`。
+- `nightim.dispatch.presence.chunks{op,target,mode}`（Counter）与 `chunk_size{op,target}`（DistributionSummary）：`target` 为 `route` / `device`，`mode` 为 `single` / `batch`。
+- `nightim.dispatch.presence.no_routes{op}`、`offline{op,result}`、`shadow{op,result}`（Counter，`result` 为 `saved`/`failed`，影子为 `sampled`/`match`/`diff`/`failed`）、`push_batch.duration{op}`（Timer）。`op` 为 `message`、`recall` 或 `unspecified`。
 
 ---
 

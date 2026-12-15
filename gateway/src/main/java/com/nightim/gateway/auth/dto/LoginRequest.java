@@ -1,6 +1,7 @@
 package com.nightim.gateway.auth.dto;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 
 public record LoginRequest(
     /** 用户名。 */
@@ -8,6 +9,6 @@ public record LoginRequest(
     /** 密码。 */
     @NotBlank String password,
     /** 设备 ID。 */
-    @NotBlank String deviceId,
+    @NotBlank @Size(max = 64) String deviceId,
     /** 设备平台。 */
-    @NotBlank String platform) {}
+    @NotBlank @Size(max = 32) String platform) {}

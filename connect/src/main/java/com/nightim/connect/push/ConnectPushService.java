@@ -13,7 +13,9 @@ import com.nightim.common.proto.ws.v1.RecallPush;
 import com.nightim.common.proto.ws.v1.WsEnvelope;
 import com.nightim.connect.auth.ConnectionIdentity;
 import com.nightim.connect.metrics.ConnectMetrics;
+import com.nightim.connect.metrics.ConnectPerfMetrics;
 import com.nightim.connect.netty.ConnectionRegistry;
+import com.nightim.connect.netty.WsWriteTrace;
 import io.grpc.stub.StreamObserver;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
@@ -33,17 +35,29 @@ public class ConnectPushService extends ConnectPushServiceGrpc.ConnectPushServic
   private final String nodeId;
   private final ConnectionRegistry registry;
   private final ConnectMetrics metrics;
+  private final ConnectPerfMetrics perfMetrics;
 
-  /** 创建推送服务，绑定本节点 ID、连接表与指标。 */
+  /** 创建推送服务，绑定本节点 ID、连接表与指标（默认不带 D02 耗时指标）。 */
   public ConnectPushService(String nodeId, ConnectionRegistry registry, ConnectMetrics metrics) {
+    this(nodeId, registry, metrics, ConnectPerfMetrics.noop());
+  }
+
+  /** 创建带 PushBatch 请求处理与写耗时指标的推送服务。 */
+  public ConnectPushService(
+      String nodeId,
+      ConnectionRegistry registry,
+      ConnectMetrics metrics,
+      ConnectPerfMetrics perfMetrics) {
     this.nodeId = nodeId;
     this.registry = registry;
     this.metrics = metrics;
+    this.perfMetrics = perfMetrics == null ? ConnectPerfMetrics.noop() : perfMetrics;
   }
 
   /** 处理节点内一批推送：节点不匹配全判 MISROUTED，逐目标写 Channel 并汇总状态。 */
   @Override
   public void pushBatch(PushBatchRequest request, StreamObserver<PushBatchResponse> observer) {
+    long requestStart = System.nanoTime();
     boolean misrouted = !nodeId.equals(request.getNodeId());
     metrics.pushBatch(request.getTargetsCount());
     List<PushResult> results = new ArrayList<>(request.getTargetsCount());
@@ -55,16 +69,33 @@ public class ConnectPushService extends ConnectPushServiceGrpc.ConnectPushServic
       PushStatus status = misrouted ? PushStatus.MISROUTED : push(target);
       result.setStatus(status);
       metrics.pushResult(status);
+      tracePush(target, status);
       results.add(result.build());
     }
     observer.onNext(
         PushBatchResponse.newBuilder().setNodeId(nodeId).addAllResults(results).build());
     observer.onCompleted();
+    perfMetrics.pushRequest(misrouted, System.nanoTime() - requestStart);
     log.debug(
         "PushBatch handled: nodeId={}, targetCount={}, misrouted={}",
         nodeId,
         request.getTargetsCount(),
         misrouted);
+  }
+
+  /** 抽样记录单个推送目标追踪日志；只含定位字段，不含正文与 Token。 */
+  private void tracePush(PushTarget target, PushStatus status) {
+    PushMessage message = target.getMessage();
+    if (!perfMetrics.trace().sampled(message.getCopyId())) {
+      return;
+    }
+    log.info(
+        "PERF_TRACE svc=connect phase=push messageId={} seq={} copyId={} deviceId={} status={}",
+        message.getMessageId(),
+        message.getSeq(),
+        message.getCopyId(),
+        target.getDeviceId(),
+        status);
   }
 
   /** 按 connection_id 定位连接并校验身份，连接不存在或不可写返回 NOT_CONNECTED。 */
@@ -81,6 +112,7 @@ public class ConnectPushService extends ConnectPushServiceGrpc.ConnectPushServic
       return PushStatus.NOT_CONNECTED;
     }
     WsEnvelope envelope = envelope(target.getMessage());
+    WsWriteTrace.mark(channel, ConnectPerfMetrics.WriteKind.PUSH);
     channel.writeAndFlush(new BinaryWebSocketFrame(Unpooled.wrappedBuffer(envelope.toByteArray())));
     return PushStatus.DELIVERED;
   }

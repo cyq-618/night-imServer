@@ -25,6 +25,7 @@ import com.nightim.connect.config.ConnectProperties;
 import com.nightim.connect.message.MessageSender;
 import com.nightim.connect.metrics.ConnectMetrics;
 import com.nightim.connect.presence.PresenceStore;
+import com.nightim.connect.presence.PresenceWriteMode;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.crypto.RSASSASigner;
@@ -663,7 +664,7 @@ class WsFrameHandlerTest {
         new ConnectProperties.DispatchGrpc("127.0.0.1", 9002, 2000),
         new ConnectProperties.Limits(
             65536, 16384, 30000, 90000, 10000, sendRatePerSecond, 20, 10, 86_400_000L, 1_048_576L),
-        new ConnectProperties.Presence(120_000L),
+        new ConnectProperties.Presence(120_000L, PresenceWriteMode.V1, 64),
         new ConnectProperties.DeviceRegistry(2_592_000_000L, 20),
         new ConnectProperties.Netty(0, 1024, 0));
   }

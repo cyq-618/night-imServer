@@ -60,8 +60,8 @@ public class MessageCreatedMqConsumer implements AutoCloseable {
       created.setNamesrvAddr(properties.namesrvAddr());
       // 首次启动从最新位点开始：更早的实时事件由设备同步水位兜底，不补历史推送。
       created.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_LAST_OFFSET);
-      created.setConsumeThreadMin(properties.consumeThreadMin());
-      created.setConsumeThreadMax(properties.consumeThreadMax());
+      created.setConsumeThreadMin(properties.effectiveMessageConsumeThreadMin());
+      created.setConsumeThreadMax(properties.effectiveMessageConsumeThreadMax());
       created.subscribe(properties.topic(), "*");
       created.registerMessageListener(listener);
       created.start();

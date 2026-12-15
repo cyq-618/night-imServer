@@ -42,7 +42,7 @@ class AuthServiceTest {
       Clock.fixed(Instant.parse("2026-11-30T00:00:00Z"), ZoneId.of("Asia/Shanghai"));
   private final AuthProperties properties =
       new AuthProperties(
-          "http://127.0.0.1:8083",
+          "http://127.0.0.1:8084",
           new AuthProperties.Jwt(
               "src/test/resources/jwt/jwt-private.pem",
               "src/test/resources/jwt/jwt-public.pem",

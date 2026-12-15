@@ -13,6 +13,11 @@ class PresenceKeyTest {
   }
 
   @Test
+  void buildsMemberKeyV2WithVersionPrefix() {
+    assertThat(PresenceKey.memberKeyV2(1L, 2L)).isEqualTo("nightim:presence:v2:1:2");
+  }
+
+  @Test
   void extractsDeviceIdOnlyFromMatchingPrefix() {
     assertThat(PresenceKey.deviceIdOf("nightim:presence:1:2:dev-3", 1L, 2L)).isEqualTo("dev-3");
     assertThat(PresenceKey.deviceIdOf("nightim:presence:1:2:", 1L, 2L)).isNull();

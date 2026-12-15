@@ -3,9 +3,12 @@ package com.nightim.message.message.mq;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nightim.common.event.MessageCreatedEvent;
 import com.nightim.common.event.MessageRecalledEvent;
+import com.nightim.message.metrics.MessagePerfMetrics;
 import jakarta.annotation.PreDestroy;
 import java.nio.charset.StandardCharsets;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
+import org.apache.rocketmq.client.producer.SendResult;
+import org.apache.rocketmq.client.producer.SendStatus;
 import org.apache.rocketmq.common.message.Message;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,15 +23,23 @@ public class RocketMqMessageEventPublisher implements MessageEventPublisher {
 
   private final MessageMqProperties properties;
   private final ObjectMapper objectMapper;
+  private final MessagePerfMetrics perfMetrics;
 
   private volatile DefaultMQProducer producer;
   private volatile long nextStartAttemptAt;
   private volatile long lastFailureLogAt;
 
-  /** 创建 RocketMQ 事件发布器，producer 懒启动。 */
+  /** 创建 RocketMQ 事件发布器，producer 懒启动（默认不带额外指标）。 */
   public RocketMqMessageEventPublisher(MessageMqProperties properties, ObjectMapper objectMapper) {
+    this(properties, objectMapper, MessagePerfMetrics.noop());
+  }
+
+  /** 创建带发布结果指标的 RocketMQ 事件发布器，producer 懒启动。 */
+  public RocketMqMessageEventPublisher(
+      MessageMqProperties properties, ObjectMapper objectMapper, MessagePerfMetrics perfMetrics) {
     this.properties = properties;
     this.objectMapper = objectMapper;
+    this.perfMetrics = perfMetrics == null ? MessagePerfMetrics.noop() : perfMetrics;
   }
 
   /** 发布消息创建事件，key 用 copyId 便于按副本追踪与去重。 */
@@ -47,15 +58,29 @@ public class RocketMqMessageEventPublisher implements MessageEventPublisher {
   private void send(String topic, String key, Object event) {
     DefaultMQProducer current = ensureProducer();
     if (current == null) {
+      perfMetrics.mqOutcome("skipped");
       return;
     }
     try {
       String body = objectMapper.writeValueAsString(event);
       Message message = new Message(topic, "", key, body.getBytes(StandardCharsets.UTF_8));
-      current.send(message, properties.sendTimeoutMs());
+      SendResult result = current.send(message, properties.sendTimeoutMs());
+      if (result != null && result.getSendStatus() == SendStatus.SEND_OK) {
+        perfMetrics.mqOutcome("success");
+      } else {
+        perfMetrics.mqOutcome("failure");
+      }
     } catch (Exception e) {
+      perfMetrics.mqOutcome(isTimeout(e) ? "timeout" : "failure");
       markUnavailable(e);
     }
+  }
+
+  /** 发送超时归类为 timeout，其余异常归类为 failure。 */
+  private static boolean isTimeout(Exception e) {
+    String name = e.getClass().getSimpleName().toLowerCase();
+    String message = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
+    return name.contains("timeout") || message.contains("timeout");
   }
 
   /** 懒启动 producer；启动失败进入 30 秒冷却期，期间发布直接跳过。 */
@@ -85,6 +110,7 @@ public class RocketMqMessageEventPublisher implements MessageEventPublisher {
         return created;
       } catch (Exception e) {
         nextStartAttemptAt = System.currentTimeMillis() + FAILURE_COOLDOWN_MS;
+        perfMetrics.mqOutcome("circuit_open");
         logFailure("RocketMQ producer start failed, message events paused", e);
         return null;
       }
@@ -105,6 +131,7 @@ public class RocketMqMessageEventPublisher implements MessageEventPublisher {
       }
       nextStartAttemptAt = System.currentTimeMillis() + FAILURE_COOLDOWN_MS;
     }
+    perfMetrics.mqOutcome("circuit_open");
     logFailure("RocketMQ publish failed, message events paused", e);
   }
 

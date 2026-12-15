@@ -125,11 +125,20 @@ public class GrpcPushClient implements PushClient {
     return nodes;
   }
 
-  /** 把同一节点名下指向旧地址的通道从缓存移除，避免实例迁移后复用失效地址。 */
+  /** 把同一节点名下指向旧地址的通道从缓存移除并关闭，避免实例迁移后复用失效地址或泄漏通道。 */
   private void pruneStaleChannels(String nodeId, String address) {
     String activeKey = nodeId + "@" + address;
     String prefix = nodeId + "@";
-    channels.keySet().removeIf(key -> key.startsWith(prefix) && !key.equals(activeKey));
+    channels
+        .entrySet()
+        .removeIf(
+            entry -> {
+              if (!entry.getKey().startsWith(prefix) || entry.getKey().equals(activeKey)) {
+                return false;
+              }
+              entry.getValue().channel.shutdown();
+              return true;
+            });
   }
 
   /** 关闭全部 gRPC 通道，最多等待 2 秒，超时强制关闭。 */

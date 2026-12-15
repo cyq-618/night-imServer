@@ -57,7 +57,7 @@ public class CoreIdentityClient {
   public CoreIdentityClient(
       AuthProperties properties, ObjectMapper objectMapper, ServiceInstanceSelector selector) {
     this.restClient =
-        InternalRestClients.create(properties.coreBaseUrl(), selector, NacosServices.CORE);
+        InternalRestClients.create(properties.coreBaseUrl(), selector, NacosServices.MESSAGE);
     this.objectMapper = objectMapper;
   }
 

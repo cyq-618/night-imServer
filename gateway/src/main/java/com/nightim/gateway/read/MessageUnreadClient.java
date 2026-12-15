@@ -56,6 +56,17 @@ public class MessageUnreadClient {
         return List.of();
       }
       return response.data();
+    } catch (RestClientResponseException e) {
+      if (e.getStatusCode().is5xxServerError()) {
+        // 只有 Message 服务端故障才降级为空列表；4xx 是业务错误，不能静默吞掉。
+        log.warn(
+            "Conversation unread unavailable: tenantId={}, memberId={}, error={}",
+            tenantId,
+            memberId,
+            e.toString());
+        return List.of();
+      }
+      throw toBusinessException(e);
     } catch (RestClientException e) {
       log.warn(
           "Conversation unread unavailable: tenantId={}, memberId={}, error={}",

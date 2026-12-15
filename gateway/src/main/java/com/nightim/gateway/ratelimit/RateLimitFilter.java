@@ -175,10 +175,11 @@ public class RateLimitFilter extends OncePerRequestFilter {
     }
     String forwardedFor = request.getHeader(FORWARDED_FOR_HEADER);
     if (forwardedFor != null && !forwardedFor.isBlank()) {
-      int comma = forwardedFor.indexOf(',');
-      String first = (comma > 0 ? forwardedFor.substring(0, comma) : forwardedFor).trim();
-      if (!first.isEmpty()) {
-        return first;
+      // 可信代理通常按 $proxy_add_x_forwarded_for 追加，真实客户端 IP 在最右侧；取最左会被客户端伪造值绕过限流。
+      int comma = forwardedFor.lastIndexOf(',');
+      String last = (comma >= 0 ? forwardedFor.substring(comma + 1) : forwardedFor).trim();
+      if (!last.isEmpty()) {
+        return last;
       }
     }
     String realIp = request.getHeader(REAL_IP_HEADER);

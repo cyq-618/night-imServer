@@ -14,6 +14,11 @@ spring:
       connect-timeout: 1000ms
 
 nightim:
+  observability:
+    # D02 性能观测开关：false 时不注册/不记录新增细粒度指标，既有基础指标保留作为回退。
+    metrics-enabled: ${NIGHT_IM_OBSERVABILITY_METRICS_ENABLED:true}
+    # 单消息/单分片抽样追踪日志千分比（0 关闭，建议 1=千分之一）；只影响日志，不作为 Prometheus 标签。
+    trace-sample-permille: ${NIGHT_IM_OBSERVABILITY_TRACE_SAMPLE_PERMILLE:0}
   nacos:
     # 只做服务注册/发现，不做配置中心；关闭或 Nacos 不可用时回退配置地址。
     enabled: ${NIGHT_IM_NACOS_ENABLED:false}
@@ -39,11 +44,17 @@ nightim:
     node-id: ${NIGHT_IM_CONNECT_NODE_ID:connect-local-1}
     presence:
       # 必须大于心跳超时（90s）：客户端 30s 一次 PING，宕机靠 TTL 兜底。
+      # V2 中同时作为单设备逻辑过期时长与整 Key TTL；设备是否在线由各自 expire_at 决定。
       ttl-ms: ${NIGHT_IM_CONNECT_PRESENCE_TTL_MS:120000}
+      # 写入模式：V1（仅旧单设备 Key）/ DUAL_V1（双写，V1 权威）/ DUAL_V2（双写，V2 权威）/ V2。
+      # 灰度顺序 V1 → DUAL_V1 → DUAL_V2 → V2；默认 V1 不改变旧行为。
+      write-mode: ${NIGHT_IM_PRESENCE_WRITE_MODE:V1}
+      # V2 成员 Hash 的 Field 物理保护上限（与在线投递上限 10、历史设备表上限 20 独立）；超限拒绝新设备并告警。
+      field-hard-limit: ${NIGHT_IM_PRESENCE_FIELD_HARD_LIMIT:64}
     read-receipt:
       mq:
-        # 已读上报走 WS 命令 17 → Connect 直投 MQ；关闭时直接 ACK 并丢弃，仅限本地开发。
-        enabled: ${NIGHT_IM_READ_RECEIPT_MQ_ENABLED:false}
+        # 已读上报走 WS 命令 17 → Connect 直投 MQ；默认开启，仅本地开发未起 MQ 时显式关闭（关闭时直接 ACK 丢弃）。
+        enabled: ${NIGHT_IM_READ_RECEIPT_MQ_ENABLED:true}
         namesrv-addr: ${NIGHT_IM_MQ_NAMESRV:127.0.0.1:9876}
         topic: ${NIGHT_IM_READ_RECEIPT_TOPIC:im-read-receipt}
         producer-group: ${NIGHT_IM_READ_RECEIPT_PRODUCER_GROUP:night-im-connect-read-receipt-producer}
@@ -86,8 +97,12 @@ nightim:
       heartbeat-timeout-ms: 90000
       auth-timeout-ms: 10000
       send-rate-per-second: 20
-      max-unauthenticated-per-ip: 20
-      handshake-rate-per-second: 10
+      # 单 IP 未认证连接上限：企业 NAT / LB 后一个出口 IP 可能同时上线数百人，
+      # 20 会直接拒掉超出部分；500 覆盖常规大客户规模，配合 auth-timeout-ms 自动回收。
+      max-unauthenticated-per-ip: 500
+      # 按 IP 每秒握手上限；<=0 关闭。企业 NAT / LB 后面按 IP 限流会误伤（100 人同时上线只放 10 个），
+      # 当前交给 LB 抗洪水 + max-unauthenticated-per-ip + auth-timeout 兜底。
+      handshake-rate-per-second: 0
       max-connection-lifetime-ms: 86400000
       write-buffer-limit-bytes: 1048576
     netty:
@@ -96,7 +111,9 @@ nightim:
       # accept 队列长度，用于吸收握手突刺；实际还会被内核 somaxconn 截断。
       so-backlog: ${NIGHT_IM_CONNECT_NETTY_SO_BACKLOG:1024}
       # 单节点 TCP 连接上限（含未完成握手的连接），0 表示不限制；超出直接关闭。
-      max-connections: ${NIGHT_IM_CONNECT_NETTY_MAX_CONNECTIONS:0}
+      # 50000 是单节点的硬上限，用于给按 IP 的宽松配额兜底；需同步把进程 nofile 提到 6 万以上，
+      # 并保证 LB 不做超过该值的单节点回源。
+      max-connections: ${NIGHT_IM_CONNECT_NETTY_MAX_CONNECTIONS:50000}
 
 logging:
   level:

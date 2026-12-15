@@ -22,11 +22,12 @@ public class MessageGrpcConfiguration {
   public GracefulGrpcServer messageGrpcServer(
       MessageGrpcProperties properties,
       MessageSendService sendService,
+      SendMetrics sendMetrics,
       ExecutorRegistry executorRegistry) {
     Server server =
         NettyServerBuilder.forPort(properties.port())
             .executor(executorRegistry.get("message-grpc"))
-            .addService(new MessageGrpcService(sendService))
+            .addService(new MessageGrpcService(sendService, sendMetrics))
             .build();
     log.info("Message gRPC server configured: port={}", properties.port());
     return new GracefulGrpcServer(server, 5);

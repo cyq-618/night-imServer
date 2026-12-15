@@ -1,5 +1,6 @@
 package com.nightim.connect.config;
 
+import com.nightim.connect.presence.PresenceWriteMode;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties(prefix = "nightim.connect")
@@ -25,8 +26,11 @@ public record ConnectProperties(
     /** Netty 资源参数。 */
     Netty netty) {
 
-  /** 创建配置并补默认 Netty 参数。 */
+  /** 创建配置并补默认 Presence 与 Netty 参数，避免配置缺失时启动期空指针。 */
   public ConnectProperties {
+    if (presence == null) {
+      presence = new Presence(120_000L, PresenceWriteMode.V1, 64);
+    }
     if (netty == null) {
       netty = new Netty(0, 1024, 0);
     }
@@ -69,10 +73,28 @@ public record ConnectProperties(
       /** 监听端口。 */
       int port) {}
 
-  /** Presence 路由 TTL 配置。 */
+  /** Presence 路由 TTL、写入模式与 V2 成员 Hash 物理保护上限配置。 */
   public record Presence(
-      /** 路由过期时长（毫秒）。 */
-      long ttlMs) {}
+      /** 路由 TTL 与设备逻辑过期时长（毫秒）。 */
+      long ttlMs,
+      /** 写入模式：V1 / DUAL_V1 / DUAL_V2 / V2，缺省 V1。 */
+      PresenceWriteMode writeMode,
+      /** 单成员 V2 Hash 的 Field 物理保护上限，缺省 64。 */
+      int fieldHardLimit) {
+
+    /** 规范化写入模式、TTL 与物理上限，非法值回落默认。 */
+    public Presence {
+      if (ttlMs <= 0) {
+        ttlMs = 120_000L;
+      }
+      if (writeMode == null) {
+        writeMode = PresenceWriteMode.V1;
+      }
+      if (fieldHardLimit <= 0) {
+        fieldHardLimit = 64;
+      }
+    }
+  }
 
   /** 成员已知设备注册表：AUTH 成功时记录 device_id 与最近认证时间， 供 Dispatch 为离线设备补建离线缓存；TTL 与离线同步有效期一致（30 天）。 */
   public record DeviceRegistry(

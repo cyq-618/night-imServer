@@ -11,13 +11,19 @@ public final class PresenceKey {
   public static final String FIELD_EXPIRE_AT = "expire_at";
 
   private static final String PREFIX = "nightim:presence:";
+  private static final String PREFIX_V2 = PREFIX + "v2:";
 
   /** 创建 Key 工具。 */
   private PresenceKey() {}
 
-  /** 按租户、成员与设备拼出 Presence Key。 */
+  /** 按租户、成员与设备拼出 Presence Key；仅 V1 单设备路由使用。 */
   public static String of(long tenantId, long memberId, String deviceId) {
     return PREFIX + tenantId + ':' + memberId + ':' + deviceId;
+  }
+
+  /** 成员级 Presence Hash Key（V2）；Field 为完整 deviceId，不拼接设备后缀。 */
+  public static String memberKeyV2(long tenantId, long memberId) {
+    return PREFIX_V2 + tenantId + ':' + memberId;
   }
 
   /** 成员全部在线设备的扫描模式。Dispatch 用 SCAN 而不是 KEYS，避免阻塞 Redis。 */

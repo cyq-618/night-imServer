@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.verify;
 
 import com.nightim.common.error.BusinessException;
+import com.nightim.message.message.dto.MessagePayload;
 import com.nightim.message.message.dto.MessageType;
 import com.nightim.message.message.dto.SendAckStatus;
 import com.nightim.message.message.dto.SendMessageCommand;
@@ -231,6 +232,7 @@ class MessageSendMySQLIT {
     recipientExpansionService.publishCopies(
         message,
         "SINGLE",
+        new MessagePayload("hello", null, null, null, null, null),
         new SendMessageCommand(
             tenantId,
             senderMemberId,

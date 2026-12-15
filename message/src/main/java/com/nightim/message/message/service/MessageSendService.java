@@ -5,6 +5,7 @@ import com.nightim.common.error.CommonErrorCode;
 import com.nightim.message.attachment.dto.AttachmentDescriptor;
 import com.nightim.message.attachment.service.AttachmentService;
 import com.nightim.message.error.MessageErrorCode;
+import com.nightim.message.message.dto.MessagePayload;
 import com.nightim.message.message.dto.MessageType;
 import com.nightim.message.message.dto.PersistedMessage;
 import com.nightim.message.message.dto.SendAckStatus;
@@ -12,6 +13,7 @@ import com.nightim.message.message.dto.SendMessageCommand;
 import com.nightim.message.message.dto.SendMessageResult;
 import com.nightim.message.message.entity.ImMessage;
 import com.nightim.message.message.mapper.ImMessageMapper;
+import com.nightim.message.metrics.MessagePerfMetrics;
 import com.nightim.message.search.service.MessageSearchIndexService;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
@@ -48,6 +50,7 @@ public class MessageSendService {
   private final AttachmentService attachmentService;
   private final MessageSearchIndexService searchIndexService;
   private final Executor messageEventExecutor;
+  private final MessagePerfMetrics perfMetrics;
 
   /** 创建消息发送服务。 */
   public MessageSendService(
@@ -56,17 +59,20 @@ public class MessageSendService {
       MessageRecipientExpansionService expansionService,
       AttachmentService attachmentService,
       MessageSearchIndexService searchIndexService,
-      @Qualifier("messageEventExecutor") Executor messageEventExecutor) {
+      @Qualifier("messageEventExecutor") Executor messageEventExecutor,
+      MessagePerfMetrics perfMetrics) {
     this.messageMapper = messageMapper;
     this.persistenceService = persistenceService;
     this.expansionService = expansionService;
     this.attachmentService = attachmentService;
     this.searchIndexService = searchIndexService;
     this.messageEventExecutor = messageEventExecutor;
+    this.perfMetrics = perfMetrics;
   }
 
   /** 发送入口：先按 clientMsgId 查幂等，再走完整事务；只对死锁与提交结果不确定做有上限重试。 */
   public SendMessageResult send(SendMessageCommand command) {
+    long sendStart = System.nanoTime();
     // 校验
     validate(command);
 
@@ -100,7 +106,8 @@ public class MessageSendService {
             message.getId(),
             message.getSeq());
         // 发 mq，在落库之后
-        publishAfterCommit(message, persisted.conversationType(), command);
+        publishAfterCommit(message, persisted.conversationType(), persisted.payload(), command);
+        traceSend(message, persisted.conversationType(), sendStart);
         return new SendMessageResult(
             SendAckStatus.OK,
             command.clientMsgId(),
@@ -109,11 +116,8 @@ public class MessageSendService {
             message.getSeq(),
             System.currentTimeMillis());
       } catch (DuplicateKeyException e) {
-        if (!isClientMsgIdDuplicate(e)) {
-          // 其他唯一键冲突不能误判为幂等重试。
-          throw new BusinessException(
-              CommonErrorCode.INTERNAL_ERROR, CommonErrorCode.INTERNAL_ERROR.message(), e);
-        }
+        // 不依赖错误消息里的索引名区分是哪个唯一键冲突：直接按 client_msg_id 回查。
+        // 查到原消息即幂等重试（DUPLICATE）；查不到说明是 message_uuid / seq 等其它键冲突，按内部错误。
         ImMessage original = messageMapper.selectByClientMsgId(command.clientMsgId());
         if (original == null) {
           throw new BusinessException(
@@ -153,13 +157,23 @@ public class MessageSendService {
 
   /** 事务已提交后才异步展开副本并发布 MQ。发布失败或队列满只记录日志，不回滚消息、不影响 ACK。 搜索索引走独立串行线程池，ES 慢或不可用不会拖住 MQ 投递。 */
   private void publishAfterCommit(
-      ImMessage message, String conversationType, SendMessageCommand command) {
+      ImMessage message,
+      String conversationType,
+      MessagePayload payload,
+      SendMessageCommand command) {
+    long submittedAt = System.nanoTime();
     try {
       messageEventExecutor.execute(
           () -> {
+            perfMetrics.recordStage(
+                MessagePerfMetrics.Stage.ASYNC_QUEUE_WAIT, System.nanoTime() - submittedAt);
             try {
-              expansionService.publishCopies(message, conversationType, command);
+
+              // 成员展开
+              expansionService.publishCopies(message, conversationType, payload, command);
+
             } catch (RuntimeException e) {
+              perfMetrics.mqOutcome("failure");
               log.warn(
                   "Post-commit message publish failed: tenantId={}, conversationId={}, messageId={}, error={}",
                   message.getTenantId(),
@@ -178,12 +192,28 @@ public class MessageSendService {
             }
           });
     } catch (RejectedExecutionException e) {
+      perfMetrics.asyncRejected();
       log.warn(
           "Post-commit message publish rejected: tenantId={}, conversationId={}, messageId={}",
           message.getTenantId(),
           message.getConversationId(),
           message.getId());
     }
+  }
+
+  /** 抽样记录单条消息发送追踪日志；仅输出定位与耗时字段，不含正文与 Token。 */
+  private void traceSend(ImMessage message, String conversationType, long startNanos) {
+    String key = "message:" + message.getId() + ":" + message.getSeq();
+    if (!perfMetrics.trace().sampled(key)) {
+      return;
+    }
+    String copyId = message.getMessageUuid() + ("GROUP".equals(conversationType) ? "|G|0" : "|S|0");
+    log.info(
+        "PERF_TRACE svc=message phase=send messageId={} seq={} copyId={} totalMs={}",
+        message.getId(),
+        message.getSeq(),
+        copyId,
+        (System.nanoTime() - startNanos) / 1_000_000L);
   }
 
   /** 已有记录且租户与发送者一致时返回 DUPLICATE，否则视为 clientMsgId 被他人占用而拒绝。 */
@@ -199,12 +229,6 @@ public class MessageSendService {
           System.currentTimeMillis());
     }
     throw new BusinessException(MessageErrorCode.CLIENT_MSG_ID_CONFLICT);
-  }
-
-  /** 判断唯一键冲突是否来自 client_msg_id 索引。 */
-  private static boolean isClientMsgIdDuplicate(DuplicateKeyException e) {
-    String causeMessage = e.getMostSpecificCause().getMessage();
-    return causeMessage != null && causeMessage.contains("uk_client_msg_id");
   }
 
   /** 重试前随机短退避。 */

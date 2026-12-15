@@ -1,6 +1,7 @@
 package com.nightim.message.message.mq;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.nightim.message.metrics.MessagePerfMetrics;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -14,8 +15,8 @@ public class MessageMqConfiguration {
   @Bean
   @ConditionalOnProperty(prefix = "nightim.message.mq", name = "enabled", havingValue = "true")
   public MessageEventPublisher rocketMqMessageEventPublisher(
-      MessageMqProperties properties, ObjectMapper objectMapper) {
-    return new RocketMqMessageEventPublisher(properties, objectMapper);
+      MessageMqProperties properties, ObjectMapper objectMapper, MessagePerfMetrics perfMetrics) {
+    return new RocketMqMessageEventPublisher(properties, objectMapper, perfMetrics);
   }
 
   /** MQ 关闭时装配空实现发布器。 */

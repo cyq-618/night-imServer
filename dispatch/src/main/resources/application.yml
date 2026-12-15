@@ -14,6 +14,11 @@ spring:
       connect-timeout: 1000ms
 
 nightim:
+  observability:
+    # D02 性能观测开关：false 时不注册/不记录新增细粒度指标，既有基础指标保留作为回退。
+    metrics-enabled: ${NIGHT_IM_OBSERVABILITY_METRICS_ENABLED:true}
+    # 单消息/单分片抽样追踪日志千分比（0 关闭，建议 1=千分之一）；只影响日志，不作为 Prometheus 标签。
+    trace-sample-permille: ${NIGHT_IM_OBSERVABILITY_TRACE_SAMPLE_PERMILLE:0}
   nacos:
     # 只做服务注册/发现，不做配置中心；关闭或 Nacos 不可用时回退 connect-nodes 配置。
     enabled: ${NIGHT_IM_NACOS_ENABLED:false}
@@ -33,8 +38,8 @@ nightim:
       metrics-port: ${NIGHT_IM_DISPATCH_METRICS_PORT:9102}
   dispatch:
     mq:
-      # 与 Message 发布端保持一致，默认关闭；本地联调显式打开。
-      enabled: ${NIGHT_IM_DISPATCH_MQ_ENABLED:false}
+      # 消费 Message 发布的实时投递事件，默认开启；仅本地未起 MQ 时显式关闭。
+      enabled: ${NIGHT_IM_DISPATCH_MQ_ENABLED:true}
       namesrv-addr: ${NIGHT_IM_MQ_NAMESRV:127.0.0.1:9876}
       topic: ${NIGHT_IM_MQ_TOPIC:im-message-created}
       recall-topic: ${NIGHT_IM_MQ_RECALL_TOPIC:im-message-recalled}
@@ -42,11 +47,29 @@ nightim:
       recall-consumer-group: ${NIGHT_IM_DISPATCH_RECALL_CONSUMER_GROUP:night-im-dispatch-recall-consumer}
       consume-thread-min: 4
       consume-thread-max: 16
+      # 普通消息消费者可选独立线程配置；<=0 沿用上面的 consume-thread-min/max（默认行为不变）。
+      message-consume-thread-min: ${NIGHT_IM_DISPATCH_MESSAGE_CONSUME_THREAD_MIN:0}
+      message-consume-thread-max: ${NIGHT_IM_DISPATCH_MESSAGE_CONSUME_THREAD_MAX:0}
       retry-start-interval-ms: 30000
+      # 消费失败消息落入的死信队列，供人工检查"哪些消息消费失败"。
+      dead-letter-topic: ${NIGHT_IM_DISPATCH_DLQ_TOPIC:im-message-created-dlq}
+      recall-dead-letter-topic: ${NIGHT_IM_DISPATCH_RECALL_DLQ_TOPIC:im-message-recalled-dlq}
+      dead-letter-producer-group: ${NIGHT_IM_DISPATCH_DLQ_PRODUCER_GROUP:night-im-dispatch-dlq-producer}
+      dead-letter-send-timeout-ms: 2000
     presence:
-      # SCAN 单次数量；成员在线设备很少，不需要大 count。
+      # 读取模式：V1（旧单设备 Key 扫描）/ V2（成员 Hash）/ CANARY（按 v2-tenant-ids 切租户）/ SHADOW（V1 投递 + 抽样对照 V2）。
+      # 默认 V1 不改变旧行为；灰度顺序 V1 → SHADOW → CANARY → V2。
+      read-mode: ${NIGHT_IM_PRESENCE_READ_MODE:V1}
+      # 开启后 V2 使用 Pipeline HGETALL、设备注册表使用 Pipeline ZREVRANGE；关闭时逐成员 HGETALL / ZREVRANGE。
+      batch-enabled: ${NIGHT_IM_PRESENCE_BATCH_ENABLED:false}
+      batch-size: ${NIGHT_IM_PRESENCE_BATCH_SIZE:200}
+      # SHADOW 模式对照采样千分比（0 关闭，建议从 1 即千分之一开始）。
+      shadow-permille: ${NIGHT_IM_PRESENCE_SHADOW_PERMILLE:0}
+      # CANARY 模式启用 V2 读取的租户 ID 列表；空列表仍读 V1。
+      v2-tenant-ids: []
+      # SCAN 单次数量；仅 V1 legacy 路径使用。
       scan-count: 200
-      # 防御异常数据：单成员最多展开的设备数，超过截断并告警。
+      # 投递上限：单成员最多推送的设备数；先过滤过期与非法项，再按 expire_at 降序、deviceId 升序稳定截取。
       max-devices-per-member: 10
     push:
       # 单次 PushBatch 的目标连接上限，避免塞爆 Connect 写缓冲。

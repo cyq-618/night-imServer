@@ -1,6 +1,8 @@
 package com.nightim.dispatch.config;
 
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties(prefix = "nightim.dispatch")
@@ -18,8 +20,11 @@ public record DispatchProperties(
     /** 配置文件中 Connect 节点地址。 */
     Map<String, String> connectNodes) {
 
-  /** 规范化节点映射为空 Map。 */
+  /** 规范化节点映射与 Presence 配置，避免配置缺失时启动期空指针。 */
   public DispatchProperties {
+    if (presence == null) {
+      presence = Presence.defaults();
+    }
     if (connectNodes == null) {
       connectNodes = Map.of();
     }
@@ -42,8 +47,20 @@ public record DispatchProperties(
       int consumeThreadMin,
       /** 最大消费线程数。 */
       int consumeThreadMax,
+      /** 普通消息消费者独立最小线程数；<=0 时沿用 consumeThreadMin，默认行为不变。 */
+      int messageConsumeThreadMin,
+      /** 普通消息消费者独立最大线程数；<=0 时沿用 consumeThreadMax，默认行为不变。 */
+      int messageConsumeThreadMax,
       /** 启动失败重试间隔毫秒。 */
-      long retryStartIntervalMs) {
+      long retryStartIntervalMs,
+      /** 消息创建事件死信 Topic。 */
+      String deadLetterTopic,
+      /** 消息撤回事件死信 Topic。 */
+      String recallDeadLetterTopic,
+      /** 死信 producer 消费组。 */
+      String deadLetterProducerGroup,
+      /** 死信发送超时毫秒。 */
+      int deadLetterSendTimeoutMs) {
 
     /** 填充 MQ 配置默认值。 */
     public Mq {
@@ -71,16 +88,50 @@ public record DispatchProperties(
       if (retryStartIntervalMs <= 0) {
         retryStartIntervalMs = 30_000L;
       }
+      if (deadLetterTopic == null || deadLetterTopic.isBlank()) {
+        deadLetterTopic = "im-message-created-dlq";
+      }
+      if (recallDeadLetterTopic == null || recallDeadLetterTopic.isBlank()) {
+        recallDeadLetterTopic = "im-message-recalled-dlq";
+      }
+      if (deadLetterProducerGroup == null || deadLetterProducerGroup.isBlank()) {
+        deadLetterProducerGroup = "night-im-dispatch-dlq-producer";
+      }
+      if (deadLetterSendTimeoutMs <= 0) {
+        deadLetterSendTimeoutMs = 2000;
+      }
+    }
+
+    /** 普通消息消费者实际最小消费线程数：独立配置未设置时沿用共享 consumeThreadMin。 */
+    public int effectiveMessageConsumeThreadMin() {
+      return messageConsumeThreadMin > 0 ? messageConsumeThreadMin : consumeThreadMin;
+    }
+
+    /** 普通消息消费者实际最大消费线程数：独立配置未设置时沿用共享 consumeThreadMax，至少不小于最小值。 */
+    public int effectiveMessageConsumeThreadMax() {
+      int min = effectiveMessageConsumeThreadMin();
+      int max = messageConsumeThreadMax > 0 ? messageConsumeThreadMax : consumeThreadMax;
+      return Math.max(max, min);
     }
   }
 
   public record Presence(
-      /** 单次 SCAN 数量。 */
+      /** 单次 SCAN 数量；仅 V1 legacy 路径使用。 */
       int scanCount,
-      /** 单成员最多在线设备数。 */
-      int maxDevicesPerMember) {
+      /** 单成员最多在线设备数（投递上限，不保证 Redis 最多只有这些 Field）。 */
+      int maxDevicesPerMember,
+      /** 读取模式：V1 / V2 / CANARY / SHADOW，缺省 V1。 */
+      PresenceReadMode readMode,
+      /** 是否启用批量查询（V2 Pipeline HGETALL 与 ZREVRANGE 批量）。 */
+      boolean batchEnabled,
+      /** 单批最多查询的成员数，缺省 200。 */
+      int batchSize,
+      /** SHADOW 模式的对照采样千分比（0–1000）。 */
+      int shadowPermille,
+      /** CANARY 模式启用 V2 读取的租户 ID 列表；空列表仍读 V1。 */
+      List<Long> v2TenantIds) {
 
-    /** 填充 Presence 配置默认值。 */
+    /** 填充 Presence 配置默认值并归一化非法取值。 */
     public Presence {
       if (scanCount <= 0) {
         scanCount = 200;
@@ -88,6 +139,36 @@ public record DispatchProperties(
       if (maxDevicesPerMember <= 0) {
         maxDevicesPerMember = 10;
       }
+      if (readMode == null) {
+        readMode = PresenceReadMode.V1;
+      }
+      if (batchSize <= 0) {
+        batchSize = 200;
+      }
+      if (shadowPermille < 0) {
+        shadowPermille = 0;
+      }
+      if (shadowPermille > 1000) {
+        shadowPermille = 1000;
+      }
+      v2TenantIds =
+          v2TenantIds == null
+              ? List.of()
+              : List.copyOf(v2TenantIds.stream().filter(Objects::nonNull).toList());
+    }
+
+    /** 返回 V1 读取、关闭批量的默认配置；供代码内缺省与测试替身使用，不参与 Spring 绑定构造器选择。 */
+    public static Presence defaults() {
+      return new Presence(200, 10, PresenceReadMode.V1, false, 200, 0, List.of());
+    }
+
+    /** 判断该租户是否走 V2 实际读取：V2 恒真，CANARY 命中名单为真，V1/SHADOW 为假。 */
+    public boolean readsV2(long tenantId) {
+      return switch (readMode) {
+        case V2 -> true;
+        case CANARY -> v2TenantIds.contains(tenantId);
+        case V1, SHADOW -> false;
+      };
     }
   }
 

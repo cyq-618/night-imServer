@@ -15,27 +15,35 @@ public class ConnectionGuard {
       new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Window> handshakeWindows = new ConcurrentHashMap<>();
 
-  /** 创建限流守卫，参数小于 1 时按 1 处理。 */
+  /** 创建限流守卫；handshakeRatePerSecond <= 0 表示关闭按 IP 握手限流，maxUnauthenticatedPerIp 至少 1。 */
   public ConnectionGuard(int maxUnauthenticatedPerIp, int handshakeRatePerSecond) {
     this.maxUnauthenticatedPerIp = Math.max(1, maxUnauthenticatedPerIp);
-    this.handshakeRatePerSecond = Math.max(1, handshakeRatePerSecond);
+    this.handshakeRatePerSecond = handshakeRatePerSecond;
   }
 
-  /** 按 IP 占用一个未认证名额；达到上限返回 false，ip 为空直接放行。 */
+  /**
+   * 按 IP 占用一个未认证名额；达到上限返回 false，ip 为空直接放行。 用 compute 原子化，避免 release 移除映射后并发 acquire 在孤儿计数器上自增导致的漏计。
+   */
   public boolean tryAcquireUnauthenticated(String ip) {
     if (ip == null) {
       return true;
     }
-    AtomicInteger counter = unauthenticated.computeIfAbsent(ip, key -> new AtomicInteger());
-    while (true) {
-      int current = counter.get();
-      if (current >= maxUnauthenticatedPerIp) {
-        return false;
-      }
-      if (counter.compareAndSet(current, current + 1)) {
-        return true;
-      }
-    }
+    AtomicBoolean allowed = new AtomicBoolean();
+    unauthenticated.compute(
+        ip,
+        (key, existing) -> {
+          int current = existing == null ? 0 : existing.get();
+          if (current >= maxUnauthenticatedPerIp) {
+            return existing;
+          }
+          allowed.set(true);
+          if (existing == null) {
+            return new AtomicInteger(1);
+          }
+          existing.incrementAndGet();
+          return existing;
+        });
+    return allowed.get();
   }
 
   /** 归还未认证名额，计数减到 0 时移除该 IP 条目。 */
@@ -47,9 +55,9 @@ public class ConnectionGuard {
         ip, (key, counter) -> counter.decrementAndGet() <= 0 ? null : counter);
   }
 
-  /** 固定窗口按 IP 限制握手频率，返回本次是否放行，并顺带清理过期窗口。 */
+  /** 固定窗口按 IP 限制握手频率；handshakeRatePerSecond <= 0 时直接放行。 */
   public boolean tryHandshake(String ip) {
-    if (ip == null) {
+    if (handshakeRatePerSecond <= 0 || ip == null) {
       return true;
     }
     long currentSecond = System.currentTimeMillis() / 1000;
@@ -62,6 +70,7 @@ public class ConnectionGuard {
             return new Window(currentSecond, 1);
           }
           if (window.count() >= handshakeRatePerSecond) {
+            acquired.set(false);
             return window;
           }
           acquired.set(true);

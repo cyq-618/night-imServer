@@ -11,7 +11,7 @@ nightim:
       # 测试不依赖 Redis，关闭全局限流，只验证本机限流分支。
       distributed-enabled: false
   auth:
-    core-base-url: http://127.0.0.1:8083
+    core-base-url: http://127.0.0.1:8084
     jwt:
       private-key-path: src/test/resources/jwt/jwt-private.pem
       public-key-path: src/test/resources/jwt/jwt-public.pem

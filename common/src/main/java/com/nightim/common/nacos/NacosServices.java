@@ -4,7 +4,6 @@ package com.nightim.common.nacos;
 public final class NacosServices {
 
   public static final String GATEWAY = "night-im-gateway";
-  public static final String CORE = "night-im-core";
   public static final String MESSAGE = "night-im-message";
   public static final String CONNECT = "night-im-connect";
   public static final String DISPATCH = "night-im-dispatch";

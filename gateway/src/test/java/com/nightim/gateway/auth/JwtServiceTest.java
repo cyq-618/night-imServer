@@ -18,7 +18,7 @@ class JwtServiceTest {
 
   private static AuthProperties properties() {
     return new AuthProperties(
-        "http://127.0.0.1:8083",
+        "http://127.0.0.1:8084",
         new AuthProperties.Jwt(
             "src/test/resources/jwt/jwt-private.pem",
             "src/test/resources/jwt/jwt-public.pem",

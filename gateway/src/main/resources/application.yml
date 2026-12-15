@@ -60,7 +60,7 @@ nightim:
     metadata:
       http-port: ${server.port:8081}
   auth:
-    core-base-url: ${NIGHT_IM_CORE_BASE_URL:http://127.0.0.1:8083}
+    core-base-url: ${NIGHT_IM_CORE_BASE_URL:http://127.0.0.1:8084}
     jwt:
       # 开发密钥用 openssl 生成，禁止提交私钥；生产必须通过环境变量注入独立密钥。
       private-key-path: ${NIGHT_IM_JWT_PRIVATE_KEY_PATH:deploy/dev/jwt/jwt-private.pem}
@@ -75,9 +75,12 @@ nightim:
     base-url: ${NIGHT_IM_MESSAGE_BASE_URL:http://127.0.0.1:8084}
   gateway:
     rate-limit:
-      # 单实例内存计数；多实例部署时每实例独立，只作兜底防护。
+      # 默认走 Redis 全实例共享；Redis 异常时回退本机内存计数，只作兜底防护。
       enabled: ${NIGHT_IM_GATEWAY_RATE_LIMIT_ENABLED:true}
-      login-per-minute-per-ip: ${NIGHT_IM_GATEWAY_LOGIN_LIMIT_PER_MINUTE:10}
+      # /api/v1/auth/ 下按出口 IP 每分钟的调用额度。200 ≈ 单 IP 每分钟 100 人：
+      # 多租户账号登录会额外消耗一次 select-tenant 调用，按 2 次/人预留。
+      # /login 鉴权前拿不到租户，无法按租户分桶；同 IP 的多个租户共享这一份额度。
+      login-per-minute-per-ip: ${NIGHT_IM_GATEWAY_LOGIN_LIMIT_PER_MINUTE:200}
       api-per-second-per-ip: ${NIGHT_IM_GATEWAY_API_LIMIT_PER_SECOND:100}
       max-keys: ${NIGHT_IM_GATEWAY_RATE_LIMIT_MAX_KEYS:10000}
       # 开启后使用 Redis 做多实例共享计数；Redis 异常时自动回退本机计数。

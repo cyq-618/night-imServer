@@ -12,6 +12,8 @@ import com.nightim.connect.auth.JwtVerifier;
 import com.nightim.connect.message.GrpcMessageSender;
 import com.nightim.connect.message.MessageSender;
 import com.nightim.connect.metrics.ConnectMetrics;
+import com.nightim.connect.metrics.ConnectPerfMetrics;
+import com.nightim.connect.metrics.PresenceMetrics;
 import com.nightim.connect.netty.ConnectionGuard;
 import com.nightim.connect.netty.ConnectionRegistry;
 import com.nightim.connect.netty.NettyWsServer;
@@ -86,19 +88,29 @@ public class ConnectConfiguration {
         registry);
   }
 
-  /** 创建 Redis 版 Presence 存储与设备注册表，写任务交给受管单线程池。 */
+  /** 创建 Presence 写入指标记录器。 */
+  @Bean
+  public PresenceMetrics presenceMetrics(PrometheusMeterRegistry registry) {
+    return new PresenceMetrics(registry);
+  }
+
+  /** 创建 Redis 版 Presence 存储与设备注册表，写任务交给受管单线程池，按写入模式选择 V1 / V2 / 双写 Lua。 */
   @Bean
   public PresenceStore presenceStore(
       StringRedisTemplate redisTemplate,
       ConnectProperties properties,
-      ExecutorRegistry executorRegistry) {
+      ExecutorRegistry executorRegistry,
+      PresenceMetrics metrics) {
     return new RedisPresenceStore(
         redisTemplate,
         properties.nodeId(),
         properties.presence().ttlMs(),
         properties.deviceRegistry().ttlMs(),
         properties.deviceRegistry().maxDevices(),
-        executorRegistry.executor("connect-presence"));
+        properties.presence().writeMode(),
+        properties.presence().fieldHardLimit(),
+        executorRegistry.executor("connect-presence"),
+        metrics);
   }
 
   /** 创建到 Dispatch 的 ACK 上报器。 */
@@ -129,6 +141,15 @@ public class ConnectConfiguration {
     return new ConnectMetrics(registry, connectionRegistry);
   }
 
+  /** 创建发送转发、gRPC 调用与 WebSocket 写耗时专项指标。 */
+  @Bean
+  public ConnectPerfMetrics connectPerfMetrics(
+      PrometheusMeterRegistry registry,
+      @Value("${nightim.observability.metrics-enabled:true}") boolean metricsEnabled,
+      @Value("${nightim.observability.trace-sample-permille:0}") int traceSamplePermille) {
+    return new ConnectPerfMetrics(registry, metricsEnabled, traceSamplePermille);
+  }
+
   /** 在独立端口暴露指标与健康检查。 */
   @Bean(initMethod = "start", destroyMethod = "close")
   public MetricsHttpServer connectMetricsHttpServer(
@@ -147,7 +168,8 @@ public class ConnectConfiguration {
       ConnectionRegistry connectionRegistry,
       AckReporter ackReporter,
       ReadReceiptPublisher readReceiptPublisher,
-      ConnectMetrics connectMetrics) {
+      ConnectMetrics connectMetrics,
+      ConnectPerfMetrics connectPerfMetrics) {
     return new NettyWsServer(
         properties,
         jwtVerifier,
@@ -157,7 +179,8 @@ public class ConnectConfiguration {
         connectionRegistry,
         ackReporter,
         readReceiptPublisher,
-        connectMetrics);
+        connectMetrics,
+        connectPerfMetrics);
   }
 
   /** 构建并托管 PushBatch gRPC 服务，供 Dispatch 推送消息与撤回事件。 */
@@ -166,12 +189,14 @@ public class ConnectConfiguration {
       ConnectProperties properties,
       ConnectionRegistry connectionRegistry,
       ConnectMetrics connectMetrics,
+      ConnectPerfMetrics connectPerfMetrics,
       ExecutorRegistry executorRegistry) {
     Server server =
         NettyServerBuilder.forPort(properties.grpc().port())
             .executor(executorRegistry.get("connect-push-grpc"))
             .addService(
-                new ConnectPushService(properties.nodeId(), connectionRegistry, connectMetrics))
+                new ConnectPushService(
+                    properties.nodeId(), connectionRegistry, connectMetrics, connectPerfMetrics))
             .build();
     log.info(
         "Connect push gRPC server configured: port={}, nodeId={}",

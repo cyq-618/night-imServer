@@ -9,10 +9,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nightim.common.event.MessageCreatedEvent;
 import com.nightim.message.conversation.cache.GroupMemberCache;
 import com.nightim.message.conversation.mapper.MessageConversationMapper;
+import com.nightim.message.message.dto.MessagePayload;
 import com.nightim.message.message.dto.MessageType;
 import com.nightim.message.message.dto.SendMessageCommand;
 import com.nightim.message.message.entity.ImMessage;
@@ -34,7 +34,7 @@ class MessageRecipientExpansionServiceTest {
   void publishesGroupRecipientsAsSingleShard() {
     when(groupMemberCache.getMemberIds(1L, 200L)).thenReturn(List.of(10L, 11L, 12L));
 
-    service.publishCopies(message(), "GROUP", command());
+    service.publishCopies(message(), "GROUP", textPayload(), command());
 
     ArgumentCaptor<MessageCreatedEvent> captor = ArgumentCaptor.forClass(MessageCreatedEvent.class);
     verify(publisher).publish(captor.capture());
@@ -58,7 +58,7 @@ class MessageRecipientExpansionServiceTest {
   void splitsLargeRecipientSetIntoShards() {
     when(groupMemberCache.getMemberIds(1L, 200L)).thenReturn(List.of(10L, 11L, 12L, 13L, 14L, 15L));
 
-    newService(2).publishCopies(message(), "GROUP", command());
+    newService(2).publishCopies(message(), "GROUP", textPayload(), command());
 
     ArgumentCaptor<MessageCreatedEvent> captor = ArgumentCaptor.forClass(MessageCreatedEvent.class);
     verify(publisher, times(3)).publish(captor.capture());
@@ -80,7 +80,7 @@ class MessageRecipientExpansionServiceTest {
   void publishesSingleCopyToPeer() {
     when(conversationMapper.selectRecipientMemberIds(1L, 200L, 10L)).thenReturn(List.of(22L));
 
-    service.publishCopies(message(), "SINGLE", command());
+    service.publishCopies(message(), "SINGLE", textPayload(), command());
 
     ArgumentCaptor<MessageCreatedEvent> captor = ArgumentCaptor.forClass(MessageCreatedEvent.class);
     verify(publisher).publish(captor.capture());
@@ -95,14 +95,14 @@ class MessageRecipientExpansionServiceTest {
   void doesNotPublishWhenConversationHasNoRecipients() {
     when(groupMemberCache.getMemberIds(1L, 200L)).thenReturn(List.of(10L));
 
-    service.publishCopies(message(), "GROUP", command());
+    service.publishCopies(message(), "GROUP", textPayload(), command());
 
     verifyNoInteractions(publisher);
   }
 
   @Test
   void doesNotExpandWhenMqDisabled() {
-    newService(false, 200).publishCopies(message(), "GROUP", command());
+    newService(false, 200).publishCopies(message(), "GROUP", textPayload(), command());
 
     verifyNoInteractions(conversationMapper, groupMemberCache, publisher);
   }
@@ -121,7 +121,7 @@ class MessageRecipientExpansionServiceTest {
         new SendMessageCommand(
             1L, 10L, "dev-1", 200L, "cmid-1", MessageType.IMAGE, null, "file-1", 123L);
 
-    service.publishCopies(message, "SINGLE", command);
+    service.publishCopies(message, "SINGLE", attachmentPayload(), command);
 
     ArgumentCaptor<MessageCreatedEvent> captor = ArgumentCaptor.forClass(MessageCreatedEvent.class);
     verify(publisher).publish(captor.capture());
@@ -144,7 +144,7 @@ class MessageRecipientExpansionServiceTest {
         groupMemberCache,
         publisher,
         new MessageMqProperties(enabled, null, null, null, null, 0, shardSize),
-        new ObjectMapper());
+        com.nightim.message.metrics.MessagePerfMetrics.noop());
   }
 
   private static ImMessage message() {
@@ -164,5 +164,13 @@ class MessageRecipientExpansionServiceTest {
   private static SendMessageCommand command() {
     return new SendMessageCommand(
         1L, 10L, "dev-1", 200L, "cmid-1", MessageType.TEXT, "hello", null, 123L);
+  }
+
+  private static MessagePayload textPayload() {
+    return new MessagePayload("hello", null, null, null, null, null);
+  }
+
+  private static MessagePayload attachmentPayload() {
+    return new MessagePayload(null, "file-1", "photo.png", 1024L, "image/png", "sha256-abc");
   }
 }

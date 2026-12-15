@@ -1,7 +1,5 @@
 package com.nightim.message.message.service;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nightim.common.event.MessageCreatedEvent;
 import com.nightim.message.conversation.cache.GroupMemberCache;
 import com.nightim.message.conversation.mapper.MessageConversationMapper;
@@ -10,6 +8,7 @@ import com.nightim.message.message.dto.SendMessageCommand;
 import com.nightim.message.message.entity.ImMessage;
 import com.nightim.message.message.mq.MessageEventPublisher;
 import com.nightim.message.message.mq.MessageMqProperties;
+import com.nightim.message.metrics.MessagePerfMetrics;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,7 +29,7 @@ public class MessageRecipientExpansionService {
   private final GroupMemberCache groupMemberCache;
   private final MessageEventPublisher publisher;
   private final MessageMqProperties mqProperties;
-  private final ObjectMapper objectMapper;
+  private final MessagePerfMetrics perfMetrics;
 
   /** 创建接收成员展开服务。 */
   public MessageRecipientExpansionService(
@@ -38,12 +37,12 @@ public class MessageRecipientExpansionService {
       GroupMemberCache groupMemberCache,
       MessageEventPublisher publisher,
       MessageMqProperties mqProperties,
-      ObjectMapper objectMapper) {
+      MessagePerfMetrics perfMetrics) {
     this.conversationMapper = conversationMapper;
     this.groupMemberCache = groupMemberCache;
     this.publisher = publisher;
     this.mqProperties = mqProperties;
-    this.objectMapper = objectMapper;
+    this.perfMetrics = perfMetrics;
   }
 
   /**
@@ -51,10 +50,15 @@ public class MessageRecipientExpansionService {
    * 关闭时直接返回，不做成员展开与查询；会话类型由持久化结果透传，不再回查会话表。
    */
   public void publishCopies(
-      ImMessage message, String conversationType, SendMessageCommand command) {
+      ImMessage message,
+      String conversationType,
+      MessagePayload payload,
+      SendMessageCommand command) {
     if (!mqProperties.enabled()) {
+      perfMetrics.mqOutcome("skipped");
       return;
     }
+    long expandStart = System.nanoTime();
     List<Long> recipients;
     if (GROUP.equals(conversationType)) {
       recipients =
@@ -66,11 +70,12 @@ public class MessageRecipientExpansionService {
           conversationMapper.selectRecipientMemberIds(
               message.getTenantId(), message.getConversationId(), message.getSenderMemberId());
     }
+    long expandNanos = System.nanoTime() - expandStart;
+    perfMetrics.recordStage(MessagePerfMetrics.Stage.MEMBER_EXPANSION, expandNanos);
     if (recipients.isEmpty()) {
       return;
     }
 
-    MessagePayload payload = payload(message, command);
     String copySeparator = GROUP.equals(conversationType) ? "|G|" : "|S|";
     long serverTimestamp = System.currentTimeMillis();
     int shardSize = mqProperties.fanoutShardSize();
@@ -79,9 +84,10 @@ public class MessageRecipientExpansionService {
       int from = shardIndex * shardSize;
       List<Long> shard =
           List.copyOf(recipients.subList(from, Math.min(from + shardSize, recipients.size())));
-      publisher.publish(
+      String copyId = message.getMessageUuid() + copySeparator + shardIndex;
+      MessageCreatedEvent event =
           new MessageCreatedEvent(
-              message.getMessageUuid() + copySeparator + shardIndex,
+              copyId,
               message.getId(),
               message.getMessageUuid(),
               message.getTenantId(),
@@ -103,7 +109,16 @@ public class MessageRecipientExpansionService {
               shard.get(0),
               shard,
               shardIndex,
-              totalShards));
+              totalShards);
+      long publishStart = System.nanoTime();
+      try {
+        publisher.publish(event);
+      } finally {
+        long publishNanos = System.nanoTime() - publishStart;
+        perfMetrics.recordStage(MessagePerfMetrics.Stage.MQ_PUBLISH, publishNanos);
+        traceShard(
+            message, copyId, shardIndex, totalShards, shard.size(), expandNanos, publishNanos);
+      }
     }
     log.debug(
         "Message copies published: tenantId={}, conversationId={}, messageId={}, recipientCount={}, shardCount={}",
@@ -114,18 +129,27 @@ public class MessageRecipientExpansionService {
         totalShards);
   }
 
-  /** 从已提交的 payload_json 还原正文与附件引用；解析失败时退回命令中的文本，避免中断事件发布。 */
-  private MessagePayload payload(ImMessage message, SendMessageCommand command) {
-    try {
-      if (message.getPayloadJson() != null) {
-        return objectMapper.readValue(message.getPayloadJson(), MessagePayload.class);
-      }
-    } catch (JsonProcessingException | IllegalArgumentException e) {
-      log.warn(
-          "Cannot parse message payload before publishing: messageId={}, error={}",
-          message.getMessageUuid(),
-          e.toString());
+  /** 抽样记录单个分片展开与发布追踪日志；不输出正文与 Token。 */
+  private void traceShard(
+      ImMessage message,
+      String copyId,
+      int shardIndex,
+      int totalShards,
+      int recipients,
+      long expandNanos,
+      long publishNanos) {
+    if (!perfMetrics.trace().sampled(copyId)) {
+      return;
     }
-    return new MessagePayload(command.text(), null, null, null, null, null);
+    log.info(
+        "PERF_TRACE svc=message phase=shard messageId={} seq={} copyId={} shardIndex={} totalShards={} recipients={} expandMs={} publishMs={}",
+        message.getId(),
+        message.getSeq(),
+        copyId,
+        shardIndex,
+        totalShards,
+        recipients,
+        expandNanos / 1_000_000L,
+        publishNanos / 1_000_000L);
   }
 }

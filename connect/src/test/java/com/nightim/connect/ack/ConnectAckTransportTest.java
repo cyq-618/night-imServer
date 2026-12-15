@@ -22,6 +22,7 @@ import com.nightim.connect.netty.ConnectionGuard;
 import com.nightim.connect.netty.ConnectionRegistry;
 import com.nightim.connect.netty.NettyWsServer;
 import com.nightim.connect.presence.PresenceStore;
+import com.nightim.connect.presence.PresenceWriteMode;
 import com.nightim.connect.read.NoopReadReceiptPublisher;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
@@ -160,7 +161,7 @@ class ConnectAckTransportTest {
         new ConnectProperties.DispatchGrpc("127.0.0.1", dispatchPort, 2000),
         new ConnectProperties.Limits(
             65536, 16384, 30000, 90000, 10000, 20, 20, 10, 86_400_000L, 1_048_576L),
-        new ConnectProperties.Presence(120_000L),
+        new ConnectProperties.Presence(120_000L, PresenceWriteMode.V1, 64),
         new ConnectProperties.DeviceRegistry(60_000L, 20),
         new ConnectProperties.Netty(0, 1024, 0));
   }
