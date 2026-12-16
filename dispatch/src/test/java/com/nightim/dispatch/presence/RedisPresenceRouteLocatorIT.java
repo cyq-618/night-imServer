@@ -222,4 +222,76 @@ class RedisPresenceRouteLocatorIT {
             PresenceCodecV2.encode(new PresenceValueV2(nodeId, connectionId, expireAt)));
     redis.expire(key, TTL_MS, TimeUnit.MILLISECONDS);
   }
+
+  @Test
+  void jointReadHandlesEmptyShardFreshRouteAndRegistryLimits() {
+    var members = java.util.stream.LongStream.rangeClosed(1, 100).boxed().toList();
+    var reader = new RedisShardReader(redis, 10, 2, new PresenceReadMetrics(meterRegistry));
+    var empty = reader.read(tenantId, members);
+    assertThat(empty.online()).isEmpty();
+    assertThat(empty.devices()).isEmpty();
+    writeV2Route(memberId, "phone", "n", "old", System.currentTimeMillis() + TTL_MS);
+    writeV2Route(otherMemberId, "expired", "n", "old", System.currentTimeMillis() - 1);
+    String key = DeviceRegistryKey.of(tenantId, otherMemberId);
+    for (int i = 1; i <= 3; i++) redis.opsForZSet().add(key, "d" + i, i);
+    var first = reader.read(tenantId, members);
+    assertThat(first.online()).containsOnlyKeys(memberId);
+    assertThat(first.online().get(memberId).get(0).connectionId()).isEqualTo("old");
+    assertThat(first.devices()).containsOnlyKeys(otherMemberId);
+    assertThat(first.devices().get(otherMemberId)).containsExactly("d3", "d2");
+    assertThat(reader.read(otherTenantId, members).online()).isEmpty();
+    writeV2Route(memberId, "phone", "n", "new", System.currentTimeMillis() + TTL_MS);
+    assertThat(reader.read(tenantId, members).online().get(memberId).get(0).connectionId())
+        .isEqualTo("new");
+    assertThat(
+            reader.read(tenantId, java.util.stream.LongStream.rangeClosed(1, 101).boxed().toList()))
+        .isNull();
+    // 注册设备上限配置超过 100 台时不启用联合读，回退原分批读取。
+    assertThat(
+            new RedisShardReader(redis, 10, 101, PresenceReadMetrics.noop())
+                .read(tenantId, List.of(memberId)))
+        .isNull();
+  }
+
+  @Test
+  void jointReadSuppressesOfflineForCorruptAndTruncatedPresence() {
+    var reader = new RedisShardReader(redis, 1, 2, PresenceReadMetrics.noop());
+    var members = List.of(memberId, otherMemberId);
+    for (long id : members) {
+      redis.opsForZSet().add(DeviceRegistryKey.of(tenantId, id), "d", 1);
+      writeV2Route(id, "phone", "n", "live", System.currentTimeMillis() + TTL_MS);
+    }
+    redis.opsForHash().put(PresenceKey.memberKeyV2(tenantId, memberId), "broken", "bad");
+    writeV2Route(otherMemberId, "laptop", "n", "second", System.currentTimeMillis() + TTL_MS);
+    var snapshot = reader.read(tenantId, members);
+    assertThat(snapshot.partial()).containsExactlyInAnyOrder(memberId, otherMemberId);
+    assertThat(snapshot.devices()).isEmpty();
+    assertThat(snapshot.online().get(memberId)).hasSize(1);
+    assertThat(snapshot.online().get(otherMemberId)).hasSize(1);
+  }
+
+  @Test
+  void jointReadIsolatesWrongTypeKeysAndKeepsHealthyRoutes() {
+    var reader = new RedisShardReader(redis, 10, 20, PresenceReadMetrics.noop());
+    redis.opsForValue().set(PresenceKey.memberKeyV2(tenantId, memberId), "bad");
+    redis.opsForZSet().add(DeviceRegistryKey.of(tenantId, memberId), "must-skip", 1);
+    redis.opsForValue().set(DeviceRegistryKey.of(tenantId, otherMemberId), "bad");
+    writeV2Route(otherMemberId, "phone", "n", "live", System.currentTimeMillis() + TTL_MS);
+    var snapshot = reader.read(tenantId, List.of(memberId, otherMemberId));
+    assertThat(snapshot.failed()).containsExactly(memberId);
+    assertThat(snapshot.deviceErrors()).containsExactly(otherMemberId);
+    assertThat(snapshot.devices()).isEmpty();
+    assertThat(snapshot.online()).containsOnlyKeys(otherMemberId);
+  }
+
+  @Test
+  void oversizedHashRequestsPipelineFallback() {
+    var reader = new RedisShardReader(redis, 10, 20, PresenceReadMetrics.noop());
+    String key = PresenceKey.memberKeyV2(tenantId, memberId);
+    Map<String, String> large = new java.util.HashMap<>();
+    for (int i = 0; i < 129; i++) large.put("device" + i, "bad");
+    redis.opsForHash().putAll(key, large);
+    assertThat(reader.read(tenantId, List.of(memberId))).isNull();
+    assertThat(reader.read(tenantId, List.of(otherMemberId))).isNotNull();
+  }
 }

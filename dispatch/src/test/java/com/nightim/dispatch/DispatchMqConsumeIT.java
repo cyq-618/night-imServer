@@ -43,9 +43,15 @@ import org.springframework.data.redis.core.StringRedisTemplate;
     webEnvironment = SpringBootTest.WebEnvironment.NONE,
     properties = {
       "nightim.dispatch.mq.enabled=true",
+      "nightim.dispatch.presence.read-mode=CANARY",
+      "nightim.dispatch.presence.v2-tenant-ids[0]=2",
+      "nightim.dispatch.presence.batch-enabled=true",
+      "nightim.dispatch.presence.joint-read=true",
+      "nightim.dispatch.offline.write-batch-size=32",
       "nightim.dispatch.mq.namesrv-addr=${NIGHT_IM_MQ_NAMESRV}",
       "nightim.dispatch.mq.topic=${NIGHT_IM_MQ_TOPIC:im-message-created}",
       "nightim.dispatch.mq.consumer-group=night-im-dispatch-it-${random.uuid}",
+      "nightim.dispatch.mq.recall-consumer-group=night-im-dispatch-recall-it-${random.uuid}",
       "nightim.dispatch.connect-nodes.node-it=127.0.0.1:1",
       "nightim.dispatch.grpc.port=0",
       "spring.data.redis.host=${NIGHT_IM_REDIS_HOST}",
@@ -60,6 +66,7 @@ class DispatchMqConsumeIT {
   @Autowired private StringRedisTemplate redis;
 
   @MockBean private PushClient pushClient;
+  @Autowired private io.micrometer.core.instrument.MeterRegistry meters;
 
   private long memberId;
   private String deviceId;
@@ -139,6 +146,93 @@ class DispatchMqConsumeIT {
     Long ttl = redis.getExpire(offlineKey, TimeUnit.MILLISECONDS);
     assertThat(ttl).isNotNull().isPositive();
     assertThat(redis.hasKey(PresenceKey.of(TENANT_ID, memberId, deviceId))).isFalse();
+  }
+
+  @Test
+  void consumesHundredMemberV2ShardWithoutWritingLiveDevice() throws Exception {
+    long tenant = 2L;
+    long first = 1_000_000_000L + Math.floorMod(System.nanoTime(), 100_000_000L);
+    long last = first + 99;
+    long conversation = first + 100;
+    var members = java.util.stream.LongStream.rangeClosed(first, last).boxed().toList();
+    String hash = PresenceKey.memberKeyV2(tenant, last);
+    String registry = DeviceRegistryKey.of(tenant, last);
+    String live = OfflineMessageKey.of(tenant, last, "phone", conversation);
+    String other = OfflineMessageKey.of(tenant, last, "tablet", conversation);
+    String registered = DeviceRegistryKey.of(tenant, first);
+    String firstBox = OfflineMessageKey.of(tenant, first, "phone", conversation);
+    try {
+      redis
+          .opsForHash()
+          .put(
+              hash,
+              "phone",
+              com.nightim.common.presence.PresenceCodecV2.encode(
+                  new com.nightim.common.presence.PresenceValueV2(
+                      "node-it", "v2-last", System.currentTimeMillis() + 60000)));
+      redis.opsForZSet().add(registry, "phone", 3);
+      redis.opsForZSet().add(registry, "tablet", 2);
+      redis.opsForZSet().add(registered, "phone", 1);
+      List<PushTarget> received = new CopyOnWriteArrayList<>();
+      Mockito.when(pushClient.isConfigured("node-it")).thenReturn(true);
+      Mockito.when(pushClient.pushBatch(eq("node-it"), anyList()))
+          .thenAnswer(
+              call -> {
+                List<PushTarget> targets = call.getArgument(1);
+                received.addAll(targets);
+                return PushBatchResponse.newBuilder()
+                    .setNodeId("node-it")
+                    .addResults(
+                        PushResult.newBuilder()
+                            .setDeviceId("phone")
+                            .setConnectionId("v2-last")
+                            .setStatus(PushStatus.DELIVERED))
+                    .build();
+              });
+      var msg =
+          new MessageCreatedEvent(
+              "it-v2-" + UUID.randomUUID(),
+              1L,
+              "it-v2",
+              tenant,
+              conversation,
+              "GROUP",
+              7L,
+              10L,
+              "dev-sender",
+              "cmid-it",
+              "TEXT",
+              "mixed",
+              null,
+              null,
+              0L,
+              null,
+              null,
+              100L,
+              200L,
+              first,
+              members,
+              0,
+              1);
+      publishUntil(msg, () -> !received.isEmpty());
+      assertThat(received).hasSize(1);
+      assertThat(received.get(0).getTargetMemberId()).isEqualTo(last);
+      assertThat(received.get(0).getDeviceId()).isEqualTo("phone");
+      assertThat(redis.hasKey(live)).isFalse();
+      assertThat(redis.opsForZSet().zCard(firstBox)).isOne();
+      assertThat(redis.opsForZSet().zCard(other)).isOne();
+      assertThat(
+              meters
+                  .get("nightim.dispatch.presence.route.lookups")
+                  .tag("path", "v2_joint")
+                  .counter()
+                  .count())
+          .isPositive();
+      assertThat(meters.get("nightim.dispatch.offline.batch.duration").timer().count())
+          .isPositive();
+    } finally {
+      redis.delete(List.of(hash, registry, registered, live, other, firstBox));
+    }
   }
 
   private MessageCreatedEvent event(String copyId) {

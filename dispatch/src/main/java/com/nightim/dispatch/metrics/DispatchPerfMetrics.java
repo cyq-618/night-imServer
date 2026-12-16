@@ -57,6 +57,8 @@ public class DispatchPerfMetrics {
   private final Map<String, DistributionSummary> shardTargets = new HashMap<>();
   private final Map<String, Counter> pushTargets = new HashMap<>();
   private final Timer offlineWriteTimer;
+  private final Timer offlineBatchTimer;
+  private final Counter unknownWrites;
   private final PerfTrace trace;
 
   /** 创建指标记录器；metricsEnabled=false 或 registry 为空时指标记录为空操作，trace 仍按抽样配置工作。 */
@@ -66,6 +68,8 @@ public class DispatchPerfMetrics {
     this.trace = new PerfTrace(traceSamplePermille);
     if (!enabled) {
       this.offlineWriteTimer = null;
+      this.offlineBatchTimer = null;
+      this.unknownWrites = null;
       return;
     }
     for (Consumer consumer : Consumer.values()) {
@@ -141,6 +145,12 @@ public class DispatchPerfMetrics {
             .tag("op", "message")
             .description("单分片离线设备写入数")
             .register(registry));
+    this.offlineBatchTimer =
+        Timer.builder("nightim.dispatch.offline.batch.duration")
+            .description("批写调用总耗时，含所有子批次")
+            .publishPercentileHistogram()
+            .register(registry);
+    this.unknownWrites = registry.counter("nightim.dispatch.offline.write.unknown");
     this.offlineWriteTimer =
         Timer.builder("nightim.dispatch.offline.write.duration")
             .description("单次离线副本写入耗时")
@@ -148,6 +158,13 @@ public class DispatchPerfMetrics {
             .minimumExpectedValue(Duration.ofMillis(1))
             .maximumExpectedValue(Duration.ofSeconds(30))
             .register(registry);
+  }
+
+  public void offlineBatch(long nanos, int unknown) {
+    if (enabled) {
+      offlineBatchTimer.record(nanos, TimeUnit.NANOSECONDS);
+      if (unknown > 0) unknownWrites.increment(unknown);
+    }
   }
 
   /** 返回空操作实例。 */

@@ -57,10 +57,12 @@ nightim:
       dead-letter-producer-group: ${NIGHT_IM_DISPATCH_DLQ_PRODUCER_GROUP:night-im-dispatch-dlq-producer}
       dead-letter-send-timeout-ms: 2000
     presence:
+      # 单机 Redis V2 + 批量模式，合并在线与设备查询，每次最多 100 人。false 回退到原有 Pipeline。
+      joint-read: ${NIGHT_IM_DISPATCH_JOINT_READ:true}
       # 读取模式：V1（旧单设备 Key 扫描）/ V2（成员 Hash）/ CANARY（按 v2-tenant-ids 切租户）/ SHADOW（V1 投递 + 抽样对照 V2）。
       # 默认 V1 不改变旧行为；灰度顺序 V1 → SHADOW → CANARY → V2。
       read-mode: ${NIGHT_IM_PRESENCE_READ_MODE:V1}
-      # 开启后 V2 使用 Pipeline HGETALL、设备注册表使用 Pipeline ZREVRANGE；关闭时逐成员 HGETALL / ZREVRANGE。
+      # 开启后 V2 优先联合读取，不满足条件时用两批 Pipeline。关闭时逐成员读取。
       batch-enabled: ${NIGHT_IM_PRESENCE_BATCH_ENABLED:false}
       batch-size: ${NIGHT_IM_PRESENCE_BATCH_SIZE:200}
       # SHADOW 模式对照采样千分比（0 关闭，建议从 1 即千分之一开始）。
@@ -76,6 +78,8 @@ nightim:
       max-targets-per-batch: 100
       deadline-ms: 2000
     offline:
+      # 同一正文每批最多 32 台设备，0 切回单键写。逐设备保留覆盖、裁剪和 TTL。
+      write-batch-size: ${NIGHT_IM_DISPATCH_OFFLINE_WRITE_BATCH_SIZE:32}
       # 离线副本是可丢缓存；关闭后只做实时推送，离线设备什么都不写。
       enabled: ${NIGHT_IM_DISPATCH_OFFLINE_ENABLED:true}
       # 与离线同步有效期一致（30 天）。

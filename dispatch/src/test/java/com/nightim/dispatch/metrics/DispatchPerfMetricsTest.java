@@ -125,6 +125,20 @@ class DispatchPerfMetricsTest {
   }
 
   @Test
+  void offlineBatchRecordsTotalDurationAndUnknownWritesSubset() {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    DispatchPerfMetrics metrics = new DispatchPerfMetrics(registry, true, 0);
+
+    metrics.offlineBatch(12_000_000L, 3);
+    metrics.offlineBatch(4_000_000L, 0);
+
+    assertThat(registry.get("nightim.dispatch.offline.batch.duration").timer().count())
+        .isEqualTo(2);
+    assertThat(registry.get("nightim.dispatch.offline.write.unknown").counter().count())
+        .isEqualTo(3.0);
+  }
+
+  @Test
   void disabledMetricsDoNotRegisterMeters() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     DispatchPerfMetrics metrics = new DispatchPerfMetrics(registry, false, 0);

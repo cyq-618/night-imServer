@@ -9,6 +9,14 @@ public interface OfflineMessageStore {
   /** 追加一条离线副本。同一 device + conversation + seq 幂等覆盖。 */
   void append(long tenantId, long memberId, String deviceId, OfflineMessage message);
 
+  default boolean batched() {
+    return false;
+  }
+
+  default List<OfflineCopy.Result> appendBatch(List<OfflineCopy> requests) {
+    throw new UnsupportedOperationException("batch writes disabled");
+  }
+
   /** 按 conversation + seq 删除已确认收到的离线副本，返回实际删除条数。 */
   long delete(long tenantId, long memberId, String deviceId, long conversationId, List<Long> seqs);
 }

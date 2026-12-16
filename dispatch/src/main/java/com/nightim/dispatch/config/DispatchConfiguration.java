@@ -27,6 +27,7 @@ import com.nightim.dispatch.offline.OfflineMessageWriter;
 import com.nightim.dispatch.offline.RedisOfflineMessageStore;
 import com.nightim.dispatch.presence.PresenceRouteLocator;
 import com.nightim.dispatch.presence.RedisPresenceRouteLocator;
+import com.nightim.dispatch.presence.RedisShardReader;
 import com.nightim.dispatch.push.GrpcPushClient;
 import com.nightim.dispatch.push.PushClient;
 import com.nightim.dispatch.push.PushDispatcher;
@@ -43,6 +44,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
@@ -91,8 +93,12 @@ public class DispatchConfiguration {
   /** 创建 Redis 离线消息存储。 */
   @Bean
   public OfflineMessageStore offlineMessageStore(
-      StringRedisTemplate redisTemplate, ObjectMapper objectMapper, DispatchProperties properties) {
-    return new RedisOfflineMessageStore(redisTemplate, objectMapper, properties.offline());
+      StringRedisTemplate redisTemplate,
+      ObjectMapper objectMapper,
+      DispatchProperties properties,
+      @Value("${nightim.dispatch.offline.write-batch-size:0}") int size) {
+    return new RedisOfflineMessageStore(
+        redisTemplate, objectMapper, properties.offline(), standalone(redisTemplate) ? size : 0);
   }
 
   /** 创建带开关与失败隔离的离线写入器。 */
@@ -164,6 +170,11 @@ public class DispatchConfiguration {
     return new GrpcPushClient(properties.connectNodes(), properties.push(), selector);
   }
 
+  private static boolean standalone(StringRedisTemplate redis) {
+    return redis.getConnectionFactory() instanceof LettuceConnectionFactory factory
+        && !factory.isClusterAware();
+  }
+
   /** 创建消息推送调度器。 */
   @Bean
   public PushDispatcher pushDispatcher(
@@ -173,7 +184,17 @@ public class DispatchConfiguration {
       OfflineMessageWriter offlineMessageWriter,
       DispatchProperties properties,
       PresenceReadMetrics presenceReadMetrics,
-      DispatchPerfMetrics dispatchPerfMetrics) {
+      DispatchPerfMetrics dispatchPerfMetrics,
+      StringRedisTemplate redis,
+      @Value("${nightim.dispatch.presence.joint-read:false}") boolean joint) {
+    RedisShardReader reader =
+        joint && standalone(redis)
+            ? new RedisShardReader(
+                redis,
+                properties.presence().maxDevicesPerMember(),
+                properties.offline().maxDevicesPerMember(),
+                presenceReadMetrics)
+            : null;
     return new PushDispatcher(
         routeLocator,
         pushClient,
@@ -182,7 +203,8 @@ public class DispatchConfiguration {
         properties.push(),
         properties.presence(),
         presenceReadMetrics,
-        dispatchPerfMetrics);
+        dispatchPerfMetrics,
+        reader);
   }
 
   /** 创建撤回推送调度器。 */

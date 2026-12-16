@@ -9,3 +9,16 @@ target/
 
 deploy/dev/.env
 deploy/dev/jwt/
+
+# 部署凭据与主机密钥，禁止提交
+deploy/ops/deploy-docker.env
+deploy/ops/known_hosts
+skills/deploy/deploy-docker.env
+skills/deploy/known_hosts
+
+# 本地部署脚本与文档目录不纳入 Git 管理（保留本地文件）
+/deploy/
+/docs/
+
+# 本地构建/压缩包，禁止提交
+/dispatch.zip

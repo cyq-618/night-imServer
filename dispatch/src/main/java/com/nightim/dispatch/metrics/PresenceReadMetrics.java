@@ -164,20 +164,40 @@ public class PresenceReadMetrics {
         .record(size);
   }
 
+  /** 联合读取的耗时仅计入 route.duration{path="v2_joint"}，设备仅累计数量。 */
+  public void jointDevices(int members, int devices, int failures) {
+    if (registry == null) return;
+    String current = currentOp();
+    String path = "v2_joint";
+    counter("nightim.dispatch.presence.device.lookups", current, path, null).increment();
+    increment(counter("nightim.dispatch.presence.device.members", current, path, null), members);
+    increment(counter("nightim.dispatch.presence.device.devices", current, path, null), devices);
+    increment(
+        counter("nightim.dispatch.presence.device.failed_members", current, path, null), failures);
+  }
+
   /** 记录一次无在线路由的成员处理。 */
   public void noRoutes() {
+    noRoutes(1);
+  }
+
+  public void noRoutes(int count) {
     if (registry == null) {
       return;
     }
-    counter("nightim.dispatch.presence.no_routes", currentOp(), null, null).increment();
+    counter("nightim.dispatch.presence.no_routes", currentOp(), null, null).increment(count);
   }
 
   /** 记录一次离线副本写入结果（saved / failed）。 */
   public void offline(String result) {
+    offline(result, 1);
+  }
+
+  public void offline(String result, int count) {
     if (registry == null) {
       return;
     }
-    counter("nightim.dispatch.presence.offline", currentOp(), null, result).increment();
+    counter("nightim.dispatch.presence.offline", currentOp(), null, result).increment(count);
   }
 
   /** 记录一次 PushBatch RPC 耗时。 */

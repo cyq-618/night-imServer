@@ -2,6 +2,8 @@ package com.nightim.dispatch.offline;
 
 import com.nightim.common.offline.OfflineMessage;
 import com.nightim.dispatch.metrics.DispatchMetrics;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,6 +50,38 @@ public class DefaultOfflineMessageWriter implements OfflineMessageWriter {
       warnThrottled(tenantId, memberId, deviceId, message, e);
       return false;
     }
+  }
+
+  @Override
+  public boolean batched() {
+    return enabled && store.batched();
+  }
+
+  @Override
+  public List<OfflineCopy.Result> writeBatch(List<OfflineCopy> requests) {
+    if (!batched()) return OfflineMessageWriter.super.writeBatch(requests);
+    List<OfflineCopy.Result> results;
+    RuntimeException error = null;
+    try {
+      results = store.appendBatch(requests);
+      if (results.size() != requests.size()) {
+        throw new IllegalStateException("missing offline batch replies");
+      }
+    } catch (RuntimeException failure) {
+      results = Collections.nCopies(requests.size(), OfflineCopy.Result.UNKNOWN);
+      error = failure;
+    }
+    for (int i = 0; i < results.size(); i++) {
+      if (results.get(i) == OfflineCopy.Result.SAVED) {
+        metrics.offlineWriteSucceeded();
+      } else {
+        metrics.offlineWriteFailed();
+        OfflineCopy copy = requests.get(i);
+        if (error == null) error = new IllegalStateException("offline result " + results.get(i));
+        warnThrottled(copy.tenantId(), copy.memberId(), copy.deviceId(), copy.message(), error);
+      }
+    }
+    return results;
   }
 
   /** 30 秒窗口内只告警一次，其余失败只累计被抑制的数量。 */

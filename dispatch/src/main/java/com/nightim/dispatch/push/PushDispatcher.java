@@ -14,9 +14,11 @@ import com.nightim.dispatch.config.DispatchProperties;
 import com.nightim.dispatch.device.DeviceRegistryReader;
 import com.nightim.dispatch.metrics.DispatchPerfMetrics;
 import com.nightim.dispatch.metrics.PresenceReadMetrics;
+import com.nightim.dispatch.offline.OfflineCopy;
 import com.nightim.dispatch.offline.OfflineMessageWriter;
 import com.nightim.dispatch.presence.BatchResult;
 import com.nightim.dispatch.presence.PresenceRouteLocator;
+import com.nightim.dispatch.presence.RedisShardReader;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -50,6 +52,7 @@ public class PushDispatcher {
   private final DispatchProperties.Presence presence;
   private final PresenceReadMetrics metrics;
   private final DispatchPerfMetrics perfMetrics;
+  private final RedisShardReader jointReader;
 
   /** 创建默认 V1 读取、非批量且不带指标记录的投递编排器。 */
   public PushDispatcher(
@@ -144,6 +147,54 @@ public class PushDispatcher {
       DispatchProperties.Presence presence,
       PresenceReadMetrics metrics,
       DispatchPerfMetrics perfMetrics) {
+    this(
+        routeLocator,
+        pushClient,
+        deviceRegistry,
+        offlineWriter,
+        maxTargetsPerBatch,
+        deduplicator,
+        presence,
+        metrics,
+        perfMetrics,
+        null);
+  }
+
+  public PushDispatcher(
+      PresenceRouteLocator routes,
+      PushClient client,
+      DeviceRegistryReader registry,
+      OfflineMessageWriter writer,
+      DispatchProperties.Push push,
+      DispatchProperties.Presence presence,
+      PresenceReadMetrics metrics,
+      DispatchPerfMetrics perfMetrics,
+      RedisShardReader jointReader) {
+    this(
+        routes,
+        client,
+        registry,
+        writer,
+        push.maxTargetsPerBatch(),
+        new CopyDeduplicator(DEDUP_CAPACITY),
+        presence,
+        metrics,
+        perfMetrics,
+        jointReader);
+  }
+
+  private PushDispatcher(
+      PresenceRouteLocator routeLocator,
+      PushClient pushClient,
+      DeviceRegistryReader deviceRegistry,
+      OfflineMessageWriter offlineWriter,
+      int maxTargetsPerBatch,
+      CopyDeduplicator deduplicator,
+      DispatchProperties.Presence presence,
+      PresenceReadMetrics metrics,
+      DispatchPerfMetrics perfMetrics,
+      RedisShardReader jointReader) {
+    this.jointReader = jointReader;
     this.routeLocator = routeLocator;
     this.pushClient = pushClient;
     this.deviceRegistry = deviceRegistry;
@@ -187,6 +238,7 @@ public class PushDispatcher {
 
       for (Map.Entry<String, List<PushTarget>> entry : byNode.entrySet()) {
         pushNode(entry.getKey(), entry.getValue(), counters);
+        flushOffline(counters);
       }
     }
 
@@ -217,56 +269,98 @@ public class PushDispatcher {
     int pushTargetsCount = 0;
     int offlineSavedBefore = counters.offlineSaved;
     int offlineFailedBefore = counters.offlineFailures;
-    int chunkSize = presence.batchSize();
+    boolean joint =
+        jointReader != null
+            && presence.batchEnabled()
+            && presence.readsV2(event.tenantId())
+            && offlineWriter.enabled();
+    int chunkSize =
+        joint ? Math.min(RedisShardReader.LIMIT, presence.batchSize()) : presence.batchSize();
+    OfflineMessage body = null;
     for (int from = 0; from < memberIds.size(); from += chunkSize) {
       List<Long> chunk = memberIds.subList(from, Math.min(from + chunkSize, memberIds.size()));
       metrics.chunk("route", presence.batchEnabled() ? "batch" : "single", chunk.size());
       long routeStart = System.nanoTime();
-      BatchResult<PresenceRoute> routes = lookupRoutes(event.tenantId(), chunk);
-      routeNanos += System.nanoTime() - routeStart;
-      if (!routes.failedMemberIds().isEmpty()) {
-        log.warn(
-            "Presence lookup failed for members: tenantId={}, failedMembers={}, copyId={}",
-            event.tenantId(),
-            routes.failedMemberIds().size(),
-            event.copyId());
-      }
-
-      List<Long> offlineCandidates = new ArrayList<>();
-      for (Long memberId : chunk) {
-        if (routes.failedMemberIds().contains(memberId)) {
+      RedisShardReader.Snapshot combined = joint ? jointReader.read(event.tenantId(), chunk) : null;
+      if (combined != null) {
+        routeNanos += System.nanoTime() - routeStart;
+        metrics.chunk(
+            "device", "batch", chunk.size() - combined.failed().size() - combined.partial().size());
+        if (combined.online().isEmpty()
+            && combined.devices().isEmpty()
+            && combined.failed().isEmpty()
+            && combined.partial().isEmpty()
+            && combined.deviceErrors().isEmpty()) {
+          counters.noRoutes += chunk.size();
+          metrics.noRoutes(chunk.size());
           continue;
         }
-        if (!routes.partialMemberIds().contains(memberId)) {
-          offlineCandidates.add(memberId);
+        for (var registered : combined.devices().values()) registryDevices += registered.size();
+      } else {
+        var routes = lookupRoutes(event.tenantId(), chunk);
+        routeNanos += System.nanoTime() - routeStart;
+        if (!routes.failedMemberIds().isEmpty()) {
+          log.warn(
+              "Presence lookup failed for members: tenantId={}, failedMembers={}, copyId={}",
+              event.tenantId(),
+              routes.failedMemberIds().size(),
+              event.copyId());
         }
-      }
-      BatchResult<String> devices = new BatchResult<>(Map.of(), Set.of(), Set.of());
-      if (offlineWriter.enabled() && !offlineCandidates.isEmpty()) {
-        metrics.chunk(
-            "device", presence.batchEnabled() ? "batch" : "single", offlineCandidates.size());
-        long deviceStart = System.nanoTime();
-        devices = lookupDevices(event.tenantId(), offlineCandidates);
-        deviceNanos += System.nanoTime() - deviceStart;
-        registryDevices += registryDeviceCount(devices, offlineCandidates);
-      }
 
+        List<Long> offlineCandidates = new ArrayList<>();
+        for (Long memberId : chunk) {
+          if (routes.failedMemberIds().contains(memberId)) {
+            continue;
+          }
+          if (!routes.partialMemberIds().contains(memberId)) {
+            offlineCandidates.add(memberId);
+          }
+        }
+        BatchResult<String> devices = new BatchResult<>(Map.of(), Set.of(), Set.of());
+        if (offlineWriter.enabled() && !offlineCandidates.isEmpty()) {
+          metrics.chunk(
+              "device", presence.batchEnabled() ? "batch" : "single", offlineCandidates.size());
+          long deviceStart = System.nanoTime();
+          devices = lookupDevices(event.tenantId(), offlineCandidates);
+          deviceNanos += System.nanoTime() - deviceStart;
+          registryDevices += registryDeviceCount(devices, offlineCandidates);
+        }
+
+        combined =
+            new RedisShardReader.Snapshot(
+                routes.values(),
+                devices.values(),
+                routes.failedMemberIds(),
+                routes.partialMemberIds(),
+                devices.failedMemberIds());
+      }
+      int noRoutes = 0;
       for (Long memberId : chunk) {
-        if (routes.failedMemberIds().contains(memberId)) {
+        if (combined.failed().contains(memberId)) {
           counters.routeFailures++;
           continue;
         }
-        List<PresenceRoute> memberRoutes = routes.values().getOrDefault(memberId, List.of());
-        boolean partial = routes.partialMemberIds().contains(memberId);
+        List<PresenceRoute> memberRoutes = combined.online().getOrDefault(memberId, List.of());
+        boolean partial = combined.partial().contains(memberId);
         if (memberRoutes.isEmpty() && !partial) {
-          counters.noRoutes++;
-          metrics.noRoutes();
+          noRoutes++;
         }
         if (offlineWriter.enabled() && !partial) {
-          long offlineStart = System.nanoTime();
-          saveOfflineForAbsentDevices(
-              event, memberId, onlineDevices(memberRoutes), devices, counters);
-          offlineNanos += System.nanoTime() - offlineStart;
+          if (combined.deviceErrors().contains(memberId)) {
+            counters.registryFailures++;
+          } else {
+            List<String> devices = combined.devices().get(memberId);
+            if (devices != null && !devices.isEmpty()) {
+              long offlineStart = System.nanoTime();
+              Set<String> live = memberRoutes.isEmpty() ? Set.of() : onlineDevices(memberRoutes);
+              for (String device : devices) {
+                if (device == null || device.isBlank() || live.contains(device)) continue;
+                if (body == null) body = offlineMessage(event);
+                append(event.tenantId(), memberId, device, body, counters);
+              }
+              offlineNanos += System.nanoTime() - offlineStart;
+            }
+          }
         }
         for (PresenceRoute route : memberRoutes) {
           byNode
@@ -276,6 +370,13 @@ public class PushDispatcher {
           pushTargetsCount++;
         }
       }
+      if (noRoutes > 0) {
+        counters.noRoutes += noRoutes;
+        metrics.noRoutes(noRoutes);
+      }
+      long flushStart = System.nanoTime();
+      flushOffline(counters);
+      offlineNanos += System.nanoTime() - flushStart;
     }
     long shardNanos = System.nanoTime() - shardStart;
     int offlineWrites =
@@ -285,7 +386,9 @@ public class PushDispatcher {
         "message", shardNanos, onlineDevices, registryDevices, offlineWrites, pushTargetsCount);
     if (perfMetrics.trace().sampled(event.copyId())) {
       log.info(
-          "PERF_TRACE svc=dispatch phase=shard op=message messageId={} seq={} copyId={} members={} onlineDevices={} registryDevices={} offlineWrites={} routeMs={} deviceMs={} offlineMs={} shardMs={}",
+          "PERF_TRACE svc=dispatch phase=shard op=message messageId={} seq={} copyId={} members={}"
+              + " onlineDevices={} registryDevices={} offlineWrites={} routeMs={} deviceMs={}"
+              + " offlineMs={} shardMs={}",
           event.messageId(),
           event.seq(),
           event.copyId(),
@@ -382,29 +485,6 @@ public class PushDispatcher {
     return onlineDevices;
   }
 
-  /** 注册表里的设备不在 Presence 路由中，说明当前不在线，直接写离线副本。 注册表只包含最近 30 天认证过的设备；从未连接过的设备由后续同步从权威正文补齐。 */
-  private void saveOfflineForAbsentDevices(
-      MessageCreatedEvent event,
-      long memberId,
-      Set<String> onlineDevices,
-      BatchResult<String> devices,
-      Counters counters) {
-    if (devices.failedMemberIds().contains(memberId)) {
-      counters.registryFailures++;
-      log.warn(
-          "Device registry lookup failed: tenantId={}, targetMemberId={}",
-          event.tenantId(),
-          memberId);
-      return;
-    }
-    for (String deviceId : devices.values().getOrDefault(memberId, List.of())) {
-      if (deviceId == null || deviceId.isBlank() || onlineDevices.contains(deviceId)) {
-        continue;
-      }
-      append(event.tenantId(), memberId, deviceId, offlineMessage(event), counters);
-    }
-  }
-
   /** 向单个 Connect 节点分批推送；节点未配置或 RPC 失败的目标转为离线副本。 */
   private void pushNode(String nodeId, List<PushTarget> targets, Counters counters) {
     counters.targets += targets.size();
@@ -483,11 +563,16 @@ public class PushDispatcher {
 
   /** 把推送目标转为离线副本写入。 */
   private void saveOffline(PushTarget target, Counters counters) {
+    if (!offlineWriter.enabled()) return;
+    if (counters.lastPush != target.getMessage()) {
+      counters.lastPush = target.getMessage();
+      counters.lastBody = offlineMessage(counters.lastPush);
+    }
     append(
         target.getTenantId(),
         target.getTargetMemberId(),
         target.getDeviceId(),
-        offlineMessage(target.getMessage()),
+        counters.lastBody,
         counters);
   }
 
@@ -495,6 +580,10 @@ public class PushDispatcher {
   private void append(
       long tenantId, long memberId, String deviceId, OfflineMessage message, Counters counters) {
     if (!offlineWriter.enabled()) {
+      return;
+    }
+    if (offlineWriter.batched()) {
+      counters.pending.add(new OfflineCopy(tenantId, memberId, deviceId, message));
       return;
     }
     long writeStart = System.nanoTime();
@@ -507,6 +596,24 @@ public class PushDispatcher {
       counters.offlineFailures++;
       metrics.offline("failed");
     }
+  }
+
+  /** 只在当前回调内收集，不跨分片、不异步确认；未知写入交给原有同步通道兜底。 */
+  private void flushOffline(Counters counters) {
+    if (counters.pending.isEmpty()) return;
+    long start = System.nanoTime();
+    int saved = 0, unknown = 0;
+    for (var result : offlineWriter.writeBatch(counters.pending)) {
+      if (result == OfflineCopy.Result.SAVED) saved++;
+      else if (result == OfflineCopy.Result.UNKNOWN) unknown++;
+    }
+    int failed = counters.pending.size() - saved;
+    counters.offlineSaved += saved;
+    counters.offlineFailures += failed;
+    if (saved > 0) metrics.offline("saved", saved);
+    if (failed > 0) metrics.offline("failed", failed);
+    perfMetrics.offlineBatch(System.nanoTime() - start, unknown);
+    counters.pending.clear();
   }
 
   /** 按事件构造推送消息。 */
@@ -660,6 +767,9 @@ public class PushDispatcher {
       int registryFailures) {}
 
   private static final class Counters {
+    private PushMessage lastPush;
+    private OfflineMessage lastBody;
+    private final List<OfflineCopy> pending = new ArrayList<>();
 
     private int duplicates;
     private int unsupported;

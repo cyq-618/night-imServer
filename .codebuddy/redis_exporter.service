@@ -1,0 +1,15 @@
+[Unit]
+Description=Prometheus Redis Exporter
+After=network.target redis.service
+
+[Service]
+Type=simple
+ExecStart=/opt/exporter/bin/redis_exporter \
+  --redis.addr=redis://127.0.0.1:6379 \
+  --redis.password=Im@123456 \
+  --web.listen-address=:9121
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

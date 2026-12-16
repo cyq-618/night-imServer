@@ -180,6 +180,22 @@ class PushDispatcherBatchTest {
         .isEqualTo(1L);
   }
 
+  @Test
+  void withoutJointReaderUsesLegacyTwoBatchPipelineReadPath() {
+    locator.routes.put(11L, List.of(route(11L, "dev-1", "node-a", "conn-1")));
+    registry.devices.put(11L, List.of("dev-1", "dev-offline"));
+    client.configured.add("node-a");
+
+    dispatcher().dispatch(List.of(event("copy-fallback", List.of(11L))));
+
+    // 未注入 RedisShardReader（joint-read=false）时回到原有两批 Pipeline 读取：
+    // findRoutesBatch + findDevicesBatch，不走联合脚本。
+    assertThat(locator.singleCalls).isZero();
+    assertThat(locator.batchCalls).containsExactly(List.of(11L));
+    assertThat(registry.batchCalls).containsExactly(List.of(11L));
+    assertThat(client.calls.get("node-a")).hasSize(1);
+  }
+
   private PushDispatcher dispatcher() {
     DispatchProperties.Push push = new DispatchProperties.Push(100, 1000L);
     DispatchProperties.Presence presence =

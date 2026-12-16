@@ -163,4 +163,76 @@ class RedisOfflineMessageStoreIT {
         100L,
         200L);
   }
+
+  private RedisOfflineMessageStore batchStore() {
+    return new RedisOfflineMessageStore(
+        redis,
+        objectMapper,
+        new DispatchProperties.Offline(true, TTL_MS, MAX_PER_CONVERSATION, 20),
+        32);
+  }
+
+  @Test
+  void deviceFailureDoesNotAbortFollowingDevicesOrNextBatch() {
+    var batch = batchStore();
+    var keys = new java.util.ArrayList<String>();
+    var copies = new java.util.ArrayList<OfflineCopy>();
+    OfflineMessage body = message(CONVERSATION_ID, 7, "seven");
+    for (int i = 0; i < 35; i++) {
+      keys.add(OfflineMessageKey.of(tenantId, memberId + i, deviceId, CONVERSATION_ID));
+      copies.add(new OfflineCopy(tenantId, memberId + i, deviceId, body));
+    }
+    try {
+      redis.opsForValue().set(keys.get(1), "bad");
+      var results = batch.appendBatch(copies);
+      assertThat(results).hasSize(35);
+      for (int i = 0; i < 35; i++) {
+        assertThat(results.get(i))
+            .isEqualTo(i == 1 ? OfflineCopy.Result.FAILED : OfflineCopy.Result.SAVED);
+        if (i != 1) {
+          assertThat(redis.opsForZSet().zCard(keys.get(i))).isEqualTo(1);
+          assertThat(redis.getExpire(keys.get(i), TimeUnit.MILLISECONDS))
+              .isPositive()
+              .isLessThanOrEqualTo(TTL_MS);
+        }
+      }
+      assertThat(batch.delete(tenantId, memberId, deviceId, CONVERSATION_ID, List.of(7L))).isOne();
+      assertThat(redis.hasKey(keys.get(0))).isFalse();
+      assertThat(redis.opsForZSet().zCard(keys.get(keys.size() - 1))).isOne();
+      assertThat(redis.opsForValue().get(keys.get(1))).isEqualTo("bad");
+    } finally {
+      redis.delete(keys);
+    }
+  }
+
+  @Test
+  void batchedWritesPreserveNewestSeqOverwriteAndTenantIsolation() throws Exception {
+    var batch = batchStore();
+    String otherKey = OfflineMessageKey.of(tenantId + 1, memberId, deviceId, CONVERSATION_ID);
+    try {
+      for (long n : List.of(4L, 1L, 2L, 3L, 3L)) {
+        var a = message(CONVERSATION_ID, n, n == 3 ? "new" : "original");
+        var b = message(CONVERSATION_ID, 9L, "different");
+        assertThat(
+                batch.appendBatch(
+                    List.of(
+                        new OfflineCopy(tenantId, memberId, deviceId, a),
+                        new OfflineCopy(tenantId + 1, memberId, deviceId, b))))
+            .containsExactly(OfflineCopy.Result.SAVED, OfflineCopy.Result.SAVED);
+      }
+      var replacement = message(CONVERSATION_ID, 3L, "replaced");
+      batch.appendBatch(List.of(new OfflineCopy(tenantId, memberId, deviceId, replacement)));
+      assertThat(saved(CONVERSATION_ID))
+          .extracting(OfflineMessage::seq)
+          .containsExactly(2L, 3L, 4L);
+      assertThat(saved(CONVERSATION_ID).get(1).text()).isEqualTo("replaced");
+      assertThat(redis.opsForZSet().range(otherKey, 0, -1))
+          .hasSize(1)
+          .first()
+          .asString()
+          .contains("different");
+    } finally {
+      redis.delete(otherKey);
+    }
+  }
 }
